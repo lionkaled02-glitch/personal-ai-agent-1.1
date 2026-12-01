@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 from agent_core.agent import Agent
 from agent_core.builtin_tools import register_default_tools
@@ -17,7 +18,9 @@ from agent_core.rag.context import ContextBuilder
 from agent_core.tools import ToolRegistry
 
 
-def test_agent_passes_retrieved_data_to_planner_without_treating_it_as_instructions(tmp_path):
+def test_agent_passes_retrieved_data_to_planner_without_treating_it_as_instructions(
+    tmp_path: Path,
+) -> None:
     provider = MockModelProvider(
         responses=[
             json.dumps(
@@ -61,7 +64,7 @@ def test_agent_passes_retrieved_data_to_planner_without_treating_it_as_instructi
     assert "test" in system
 
 
-def test_context_retrieval_failure_does_not_block_task():
+def test_context_retrieval_failure_does_not_block_task() -> None:
     provider = MockModelProvider(
         responses=[
             json.dumps(
@@ -77,7 +80,7 @@ def test_context_retrieval_failure_does_not_block_task():
     register_default_tools(registry)
 
     class BrokenContext:
-        def build(self, request):
+        def build(self, request: object) -> object:
             raise RuntimeError("unavailable")
 
     agent = Agent(

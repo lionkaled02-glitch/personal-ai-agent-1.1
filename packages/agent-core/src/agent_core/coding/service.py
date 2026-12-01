@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from ..permissions import PermissionDecision
+from ..workspace import Workspace
 from .editing import CodePatchApplier
 from .limits import CodingLimits
 from .models import (
@@ -17,7 +19,7 @@ from .search import CodeSearchResult, CodeSearchRuntime
 class CodingService:
     """Provider-neutral facade; external providers remain optional and isolated."""
 
-    def __init__(self, workspace, limits: CodingLimits | None = None) -> None:
+    def __init__(self, workspace: Workspace, limits: CodingLimits | None = None) -> None:
         self.limits = limits or CodingLimits()
         self.analysis = CodingAnalysisRuntime(workspace, self.limits)
         self.search = CodeSearchRuntime(workspace, self.limits)
@@ -46,5 +48,7 @@ class CodingService:
     ) -> CodeSearchResult:
         return self.search.find_definition(project, name, max_results=max_results)
 
-    def apply(self, project: CodingProject, patch: CodePatch, *, decision):
+    def apply(
+        self, project: CodingProject, patch: CodePatch, *, decision: PermissionDecision
+    ) -> tuple[str, ...]:
         return self.patcher.apply(project, patch, decision=decision)

@@ -1054,7 +1054,9 @@ def test_agent_registers_browser_tools_and_runs_them_through_normal_flow() -> No
     register_browser_tools(registry, runtime)
 
     class BrowserOpenPlanner:
-        def plan(self, request: str, available_tools: Sequence[ToolSpec]) -> Plan:
+        def plan(
+            self, request: str, available_tools: Sequence[ToolSpec], *, context: str | None = None
+        ) -> Plan:
             assert request == "Open one isolated browser session."
             assert any(spec.name == "browser_open_session" for spec in available_tools)
             return Plan(

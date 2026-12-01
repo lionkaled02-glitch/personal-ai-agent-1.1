@@ -1,4 +1,3 @@
-# ruff: noqa: F401
 """Phase 10 coding foundation: bounded data, read-only analysis, diagnostics.
 
 The local runtime reads validated workspace files and returns bounded facts;
@@ -59,6 +58,12 @@ from .models import (
 from .runtime import CodingAnalysisRuntime
 
 __all__ = [
+    "ANALYZE",
+    "APPLY_PATCH",
+    "DEFINITIONS",
+    "SEARCH_FILES",
+    "SEARCH_SYMBOLS",
+    "SEARCH_TEXT",
     "AnalyzedCodeFile",
     "CodeAnalysisLimitReason",
     "CodeAnalysisMethod",
@@ -77,7 +82,11 @@ __all__ = [
     "CodeFileMetric",
     "CodeLanguage",
     "CodePatch",
+    "CodePatchApplier",
     "CodeRegion",
+    "CodeSearchHit",
+    "CodeSearchResult",
+    "CodeSearchRuntime",
     "CodeSkipReason",
     "CodeSymbol",
     "CodeSymbolKind",
@@ -94,6 +103,7 @@ __all__ = [
     "CodingProject",
     "CodingProvider",
     "CodingProviderError",
+    "CodingService",
     "CodingTimeoutError",
     "CodingUnsupportedOperationError",
     "CodingValidationError",
@@ -107,6 +117,7 @@ __all__ = [
     "PatchValidationStatus",
     "SkippedCodeFile",
     "TestCasePlan",
+    "register_coding_tools",
 ]
 
 from .editing import CodePatchApplier

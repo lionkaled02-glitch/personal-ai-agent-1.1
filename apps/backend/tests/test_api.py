@@ -36,7 +36,7 @@ def test_api_health_and_task_flow(tmp_path: Path) -> None:
         assert client.get(f"/tasks/{task_id}/events").status_code == 200
 
 
-def test_capabilities_and_document_indexing(tmp_path):
+def test_capabilities_and_document_indexing(tmp_path: Path) -> None:
 
     from fastapi.testclient import TestClient
 

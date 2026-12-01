@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from typing import Any
 
 import pytest
 from agent_core import (
@@ -116,7 +117,7 @@ class TestOpenAIStreaming:
                 self.choices = [Choice(content)]
 
         class Completions:
-            def create(self, **kwargs):
+            def create(self, **kwargs: Any) -> Any:
                 assert kwargs["stream"] is True
                 return iter([Chunk("Hel"), Chunk(None), Chunk("lo")])
 
@@ -131,10 +132,10 @@ class TestOpenAIStreaming:
         assert list(provider.stream(make_request())) == ["Hel", "lo"]
 
 
-def test_mock_provider_handles_basic_greeting():
+def test_mock_provider_handles_basic_greeting() -> None:
     provider = MockModelProvider()
     response = provider.complete(
-        ModelRequest(messages=[{"role": "user", "content": "مرحبا كيف انت"}])
+        ModelRequest(messages=[ChatMessage(role="user", content="مرحبا كيف انت")])
     )
     assert "demo_tool" in response.content
     assert "مساعد" in json.loads(response.content)["steps"][0]["input"]["message"]

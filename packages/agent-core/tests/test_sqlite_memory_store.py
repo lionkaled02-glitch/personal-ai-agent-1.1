@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from pathlib import Path
 
 from agent_core.memory.limits import MemoryLimits
 from agent_core.memory.models import MemoryType, SourceCategory
 from agent_core.memory.sqlite_store import SQLiteMemoryStore
 
 
-def test_sqlite_memory_round_trip(tmp_path) -> None:
+def test_sqlite_memory_round_trip(tmp_path: Path) -> None:
     path = tmp_path / "memory.sqlite3"
     now = datetime(2026, 1, 1, tzinfo=UTC)
     first = SQLiteMemoryStore(path, MemoryLimits(), clock=lambda: now)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import builtins
 import json
 import sqlite3
 import threading
@@ -124,7 +125,7 @@ class TaskStore:
 
     def events(
         self, task_id: str, limit: int = 200, after_event_id: str | None = None
-    ) -> list[dict[str, Any]]:
+    ) -> builtins.list[dict[str, Any]]:
         limit = max(1, min(limit, 1000))
         with self._lock, self._connect() as db:
             if after_event_id:

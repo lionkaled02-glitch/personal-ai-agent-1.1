@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import re
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -120,7 +121,7 @@ class CodeSearchRuntime:
             if text is None:
                 continue
             if mode == "symbol":
-                rows = (
+                rows: Iterable[tuple[int, int, str, str | None, str]] = (
                     (
                         s.region.start_line,
                         s.region.start_column or 1,
@@ -151,7 +152,7 @@ class CodeSearchRuntime:
             raise CodingLimitError()
         return query.strip()
 
-    def _files(self, root: Path):
+    def _files(self, root: Path) -> Iterator[Path]:
         count = 0
         for path in sorted(root.rglob("*")):
             if count >= self.limits.max_project_files:
@@ -213,7 +214,7 @@ class CodeSearchRuntime:
             return None
 
     @staticmethod
-    def _text_rows(text: str, query: str):
+    def _text_rows(text: str, query: str) -> Iterator[tuple[int, int, str, str | None, str]]:
         for lineno, line in enumerate(text.splitlines(), 1):
             start = line.casefold().find(query.casefold())
             if start >= 0:

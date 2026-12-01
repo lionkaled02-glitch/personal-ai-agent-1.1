@@ -62,7 +62,7 @@ def test_task_manager_cancels_queued_task(tmp_path: Path) -> None:
     assert cancelled.state.value == "CANCELLED"
 
 
-def test_event_store_supports_after_event_cursor(tmp_path) -> None:
+def test_event_store_supports_after_event_cursor(tmp_path: Path) -> None:
     from agent_core.task_manager.store import TaskStore
 
     store = TaskStore(tmp_path / "tasks.sqlite3")

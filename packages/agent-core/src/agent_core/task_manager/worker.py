@@ -85,7 +85,10 @@ class WorkerRuntime:
             # No unsafe fallback: resource serialization must be enforced by
             # the manager rather than merely recorded.
             raise WorkerRuntimeError("resource-aware submission is unavailable")
-        return submit_with_resources(request, resource_keys=keys, idempotency_key=idempotency_key)
+        task_id: str = submit_with_resources(
+            request, resource_keys=keys, idempotency_key=idempotency_key
+        )
+        return task_id
 
     def resume(self, task_id: str) -> bool:
         with self._lock:

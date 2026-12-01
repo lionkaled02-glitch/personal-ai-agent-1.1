@@ -122,7 +122,9 @@ class _HighRiskTool:
 
 
 class _HighRiskPlanner:
-    def plan(self, request: str, available_tools: Sequence[ToolSpec]) -> Plan:
+    def plan(
+        self, request: str, available_tools: Sequence[ToolSpec], *, context: str | None = None
+    ) -> Plan:
         del request
         assert any(spec.name == "delete_file" for spec in available_tools)
         return Plan(
@@ -837,7 +839,13 @@ class TestVoiceEventsAndPrivacy:
                 return ToolResult(ok=True, output={"text": input["text"]})
 
         class _EchoPlanner:
-            def plan(self, request: str, available_tools: Sequence[ToolSpec]) -> Plan:
+            def plan(
+                self,
+                request: str,
+                available_tools: Sequence[ToolSpec],
+                *,
+                context: str | None = None,
+            ) -> Plan:
                 assert any(spec.name == "echo_voice_text" for spec in available_tools)
                 return Plan(
                     steps=[
@@ -877,7 +885,13 @@ class TestVoiceEventsAndPrivacy:
         transcript = "private spoken planner marker"
 
         class _UnregisteredPlanner:
-            def plan(self, request: str, available_tools: Sequence[ToolSpec]) -> Plan:
+            def plan(
+                self,
+                request: str,
+                available_tools: Sequence[ToolSpec],
+                *,
+                context: str | None = None,
+            ) -> Plan:
                 assert not available_tools
                 return Plan(
                     steps=[
@@ -924,7 +938,13 @@ class TestVoiceEventsAndPrivacy:
                 return ToolResult(ok=False, error=transcript, error_code=transcript)
 
         class _FailingPlanner:
-            def plan(self, request: str, available_tools: Sequence[ToolSpec]) -> Plan:
+            def plan(
+                self,
+                request: str,
+                available_tools: Sequence[ToolSpec],
+                *,
+                context: str | None = None,
+            ) -> Plan:
                 del request
                 assert any(spec.name == "voice_failure_test" for spec in available_tools)
                 return Plan(

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import StrEnum
+from typing import Literal, cast
 
 from ..agent import Agent
 from ..permissions import PermissionLevel
@@ -43,7 +44,10 @@ class AutonomousRunner:
     def run(self, request: str, *, input_channel: str = "text") -> tuple[Task, RecoveryDecision]:
         last: Task | None = None
         for attempt in range(self._limits.max_attempts):
-            task = self._agent.run(request, input_channel=input_channel)
+            # input_channel is validated by Agent.run (raises for others).
+            task = self._agent.run(
+                request, input_channel=cast(Literal["text", "voice"], input_channel)
+            )
             last = task
             if task.is_terminal() and task.state.value == "COMPLETED":
                 return task, RecoveryDecision.COMPLETED

@@ -1,9 +1,10 @@
 from datetime import UTC, datetime
+from pathlib import Path
 
 from agent_core import MemoryType, SourceCategory, SQLiteMemoryStore
 
 
-def test_sqlite_memory_survives_restart(tmp_path):
+def test_sqlite_memory_survives_restart(tmp_path: Path) -> None:
     path = tmp_path / "memory.sqlite3"
     now = datetime(2026, 1, 1, tzinfo=UTC)
     first = SQLiteMemoryStore(path)

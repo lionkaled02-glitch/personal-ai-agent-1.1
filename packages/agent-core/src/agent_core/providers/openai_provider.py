@@ -20,6 +20,7 @@ Design notes:
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from typing import Any
 
 from ..errors import ProviderConfigurationError, ProviderError, TransientProviderError
@@ -103,7 +104,7 @@ class OpenAIProvider(ModelProvider):
 
         return self._to_response(raw)
 
-    def stream(self, request: ModelRequest):
+    def stream(self, request: ModelRequest) -> Iterator[str]:
         """Yield bounded text deltas from an OpenAI streaming response.
 
         Streaming is deliberately not retried: once a caller has consumed

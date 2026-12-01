@@ -1,6 +1,14 @@
--e packages/agent-core
+-e packages/agent-core[docs,media-image]
 -e packages/creation-agent
--e apps/backend
+# The backend is NOT installed as a package (its wheel would expose a
+# top-level `src` package, which collides with mypy's module naming for
+# apps/backend/src). It runs directly from the repository root as
+# `uvicorn apps.backend.src.api:app` (see scripts/run_server.ps1); its
+# runtime dependencies are declared here instead.
+fastapi>=0.115,<1
+uvicorn[standard]>=0.30,<1
 pytest>=8,<9
 ruff>=0.8,<1
 mypy>=1.13,<2
+# starlette>=1.x TestClient imports httpx2 (httpx fallback is deprecated).
+httpx2>=2,<3

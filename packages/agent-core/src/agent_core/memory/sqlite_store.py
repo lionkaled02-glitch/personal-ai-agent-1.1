@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import builtins
 import json
 import sqlite3
 import threading
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 from ..events import Clock
 from .limits import MemoryLimits
@@ -73,7 +75,7 @@ class SQLiteMemoryStore:
                 (item.memory_id, payload),
             )
 
-    def remember(self, **kwargs) -> Memory:
+    def remember(self, **kwargs: Any) -> Memory:
         item = self._memory.remember(**kwargs)
         self._persist(item)
         return item
@@ -81,7 +83,7 @@ class SQLiteMemoryStore:
     def get(self, memory_id: str) -> Memory | None:
         return self._memory.get(memory_id)
 
-    def update(self, memory_id: str, **kwargs) -> Memory:
+    def update(self, memory_id: str, **kwargs: Any) -> Memory:
         item = self._memory.update(memory_id, **kwargs)
         self._persist(item)
         return item
@@ -95,10 +97,10 @@ class SQLiteMemoryStore:
                 self._persist(item)
         return item
 
-    def list(self, **kwargs) -> list[Memory]:
+    def list(self, **kwargs: Any) -> builtins.list[Memory]:
         return self._memory.list(**kwargs)
 
-    def recall(self, query: str, **kwargs) -> list[Memory]:
+    def recall(self, query: str, **kwargs: Any) -> builtins.list[Memory]:
         return self._memory.recall(query, **kwargs)
 
     def purge_expired(self, now: datetime | None = None) -> int:

@@ -18,8 +18,7 @@ cd personal-ai-agent
 python3 -m venv .venv
 source .venv/bin/activate
 
-pip install -e packages/agent-core   # the core library (editable)
-pip install pytest ruff mypy          # dev tools
+pip install -r requirements-dev.txt   # editable packages + dev tools + test extras
 
 # only if you will develop/test against a real OpenAI model:
 pip install -e "packages/agent-core[openai]"
@@ -64,8 +63,10 @@ python apps/backend/src/main.py "Run the demo tool."
   document_fixtures.py` builds deterministic TXT/MD/PDF/DOCX/PPTX/XLSX
   fixtures in temp directories (the PDF is generated structurally). Never
   test against real user files.
-- Place core tests in `packages/agent-core/tests/` and app-level tests in
-  `apps/backend/tests/`.
+- Place core tests in `packages/agent-core/tests/`, creation tests in
+  `packages/creation-agent/tests/`, worker tests in `services/worker/tests/`,
+  and app-level tests in `apps/backend/tests/`. A bare `pytest` runs all
+  four suites.
 
 ---
 

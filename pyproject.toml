@@ -18,6 +18,10 @@ ignore = ["RUF012"]
 [tool.mypy]
 python_version = "3.11"
 strict = true
+# Derive module names from the repo root for namespace dirs like
+# apps/backend/src (otherwise the same file is registered both as `src.api`
+# and `apps.backend.src.api` and checking aborts).
+explicit_package_bases = true
 # Resolve agent_core from source so type checking does not depend on the
 # editable install (PEP 660 editables are unreliable for mypy).
 mypy_path = "packages/agent-core/src"
@@ -29,7 +33,15 @@ files = [
 ]
 
 [tool.pytest.ini_options]
-testpaths = ["packages/agent-core/tests", "apps/backend/tests"]
+testpaths = [
+    "packages/agent-core/tests",
+    "packages/creation-agent/tests",
+    "apps/backend/tests",
+    "services/worker/tests",
+]
+# Worker sources are plain modules (not an installed package); put them on
+# the test import path so `pytest` with no arguments runs every suite.
+pythonpath = ["services/worker/src"]
 addopts = "-q"
 markers = [
     "live: tests that call a real external AI API (opt-in, skipped unless credentials are present)",

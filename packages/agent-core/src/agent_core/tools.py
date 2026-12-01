@@ -83,9 +83,13 @@ class Tool(Protocol):
     method. Tools must be deterministic (or say so in their description),
     must not read secrets from the environment, and must keep side effects
     inside the areas their permission level covers.
+
+    ``spec`` is declared read-only so implementations may expose it as a
+    plain attribute or as a ``@property`` (both satisfy the protocol).
     """
 
-    spec: ToolSpec
+    @property
+    def spec(self) -> ToolSpec: ...
 
     def run(self, input: dict[str, Any]) -> ToolResult: ...
 

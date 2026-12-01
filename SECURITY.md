@@ -709,6 +709,69 @@ not wired into `Agent`.
 
 ---
 
+### Local API security baseline (Phase 0)
+
+Phase 0 hardens the local FastAPI/WebSocket surface (`apps/backend`) without
+changing the architecture or the agent core.
+
+- **Optional bearer-token authentication (`API_AUTH_TOKEN`).** Read directly
+  from the environment by the backend — never by `Settings`, which stays
+  secret-free (section 2). When set, every route except `/`, `/health` and
+  `/auth/status` requires `Authorization: Bearer <token>` with a
+  constant-time comparison (`hmac.compare_digest`); the WebSocket
+  additionally accepts `?token=` because browsers cannot set headers on a
+  WebSocket handshake. Failures return `401` with `WWW-Authenticate: Bearer`.
+  The web UI prompts once on the first 401 and keeps the token in
+  `sessionStorage`.
+- **Browser same-origin policy when no token is configured.** Requests
+  carrying `Origin` (or `Referer` as fallback) must match the request `Host`
+  (loopback-to-loopback pairings on different ports count as first-party;
+  opaque `Origin: null` is treated as cross-site). Cross-site HTTP requests
+  get `403`; cross-site WebSocket handshakes are rejected before the route
+  runs (uvicorn answers `HTTP 403` to the upgrade). Non-browser clients
+  (no `Origin`/`Referer`, e.g. curl or scripts) are unaffected, as are
+  same-origin browser requests.
+- **No CORS policy is registered.** The browser default (no cross-origin
+  reads) therefore applies; combined with the origin checks above this keeps
+  the app a local, single-user trust model without adding dependencies.
+- **WebSocket event pagination.** The task event stream pages the durable
+  log with an `after_event_id` cursor (200 events per page) and only then
+  signals `TASK_STREAM_COMPLETE`, so long-running tasks with more than one
+  page of events deliver every event exactly once, in order. The previous
+  handler re-read only the first 200 events on every poll and silently
+  dropped everything beyond them.
+- **Cancellation and resume gaps closed.** A persisted non-terminal task
+  with no active in-process future (paused after a restart, or a
+  never-started placeholder) is now cancellable through the existing
+  endpoint; resume fails fast with `409` when a step was interrupted
+  mid-run instead of returning a false success; an unexpected resume
+  failure is persisted on the durable task (`resume failed: ...`) and
+  announced as `TASK_FAILED` rather than vanishing in a fire-and-forget
+  future.
+- **Unchanged Phase 0/3 guarantees.** Document endpoints still resolve
+  every path through the `Workspace` boundary (fail-closed, no host-path or
+  content leakage in errors, bounded search results); approval decisions
+  remain keyed by `(task_id, step_id)` and fail closed on timeout; no shell,
+  raw filesystem, or arbitrary-execution endpoint exists.
+
+Residual risks, deliberately documented rather than changed in Phase 0:
+
+- **DNS rebinding in no-token mode.** A hostile page whose hostname resolves
+  to loopback presents a matching `Origin`/`Host` pair and passes the
+  same-origin check (same limitation class as the documented browser
+  SSRF/DNS-rebinding gap above). Set `API_AUTH_TOKEN` when that matters.
+- **WebSocket token in the query string.** `?token=` is visible to local
+  proxy/process logs; acceptable for a loopback, single-user deployment.
+- **Zero-step resume completes via the verifier.** Resuming a task that has
+  no plan at all (zero steps) would verify as "nothing pending" and
+  complete without executing anything. The normal flow cannot produce this
+  state (planning precedes the first durable checkpoint), so it is
+  documented instead of changed; a crash-driven instance should be
+  cancelled and resubmitted.
+- **Authentication only, no multi-user authorization.** Any holder of the
+  token (or any loopback client in no-token mode) can read every task and
+  decide every approval; per-user scoping remains Phase 12 work.
+
 ## 5. Reporting
 
 Report suspected vulnerabilities or unsafe behavior by opening a private
@@ -789,4 +852,7 @@ issue (do not post secrets or proof-of-concept exploit details publicly).
 | Coding source/path bounds through `Workspace`, hash-precondition proposals, metadata-only observations | IMPLEMENTED |
 | Coding write/apply, shell/process, arbitrary code, compiler, package install, test/build execution | NOT IMPLEMENTED (explicitly excluded) |
 | Unrestricted browser autonomy, host allowlist, and SSRF/DNS-rebinding defense | NOT IMPLEMENTED (documented limitation) |
-| UI/API authentication | NOT IMPLEMENTED (Phase 12) |
+| UI/API authentication (Phase 0 baseline: optional bearer token over env, constant-time compare, public-route exemptions) | IMPLEMENTED (Phase 0; Phase 12 may extend) |
+| Browser same-origin enforcement for HTTP requests and WebSocket handshakes in no-token mode; no CORS additions | IMPLEMENTED (Phase 0) |
+| WebSocket task-event pagination via durable cursor (no event loss beyond page 1; terminal drain before complete) | IMPLEMENTED (Phase 0) |
+| Cancellation of persisted tasks with no active worker; resume fail-fast on interrupted steps; resume failures persisted on the task | IMPLEMENTED (Phase 0) |
