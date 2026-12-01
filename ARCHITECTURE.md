@@ -44,10 +44,11 @@ dependency direction (a layer may depend only on layers below it).
 
 **What "PARTIAL" means on the bottom row:** provider *interfaces* exist
 (`ModelProvider`, `ComputerProvider`, `BrowserProvider`), the deterministic
-mock model provider is implemented, and the OpenAI adapter (optional extra) is
-implemented. Provider-neutral computer and browser foundations exist, with
-optional Windows UI Automation and Playwright adapters; unrestricted browser
-or computer control does not.
+mock model provider is implemented, and both real adapters are implemented:
+the OpenAI adapter (optional extra) and the local Ollama adapter (stdlib
+HTTP, no API key). Provider-neutral computer and browser foundations exist,
+with optional Windows UI Automation and Playwright adapters; unrestricted
+browser or computer control does not.
 
 The implemented portion is the middle band: **Orchestrator → Planner →
 Model Gateway → Provider → Tool Registry → Permission**, plus the opt-in

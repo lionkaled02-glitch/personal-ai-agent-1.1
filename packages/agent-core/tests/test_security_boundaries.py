@@ -60,6 +60,16 @@ SRC = Path(__file__).resolve().parents[1] / "src" / "agent_core"
 # Modules/capabilities that must never appear in core source. The vendor
 # provider SDK (openai, imported lazily in providers/) is deliberately NOT
 # on this list: it is the approved, isolated provider layer, not a tool.
+#
+# File-scoped exceptions: the local Ollama provider speaks stdlib HTTP to
+# the credential-free local API (Phase 1 requirement: no vendor SDK, no
+# unnecessary dependencies, no API key). It is the ONE approved raw-network
+# client in core source; network modules stay forbidden everywhere else
+# (tools, parsers, planner, memory, ...), and every other control above
+# still applies to it.
+NETWORK_CLIENT_ALLOWLIST: dict[str, set[str]] = {
+    "urllib.request": {"providers/ollama_provider.py"},
+}
 FORBIDDEN_MODULES = {
     "subprocess",
     "shutil",
@@ -83,8 +93,12 @@ _IMPORT_RE = re.compile(r"^\s*(?:import|from)\s+([A-Za-z_][A-Za-z0-9_.]*)", re.M
 class TestStaticSourceBoundaries:
     @pytest.mark.parametrize("module", sorted(FORBIDDEN_MODULES))
     def test_forbidden_module_not_imported(self, module: str) -> None:
+        allowed = NETWORK_CLIENT_ALLOWLIST.get(module, set())
         offenders = []
         for path in sorted(SRC.rglob("*.py")):
+            relative = path.relative_to(SRC).as_posix()
+            if relative in allowed:
+                continue  # approved network client (see allowlist comment)
             source = path.read_text(encoding="utf-8")
             for match in _IMPORT_RE.finditer(source):
                 imported = match.group(1)

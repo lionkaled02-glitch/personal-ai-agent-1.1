@@ -11,8 +11,9 @@ ModelProvider interface with a deterministic mock, and one demo tool that
 proves the end-to-end flow.
 
 Phase 1 (IMPLEMENTED): model gateway (error normalization + safe retry),
-configuration-driven provider selection, and a real OpenAI provider adapter
-(optional ``openai`` extra, lazy SDK import).
+configuration-driven provider selection, a real OpenAI provider adapter
+(optional ``openai`` extra, lazy SDK import), and a local Ollama adapter
+(stdlib HTTP, no API key).
 
 Phase 2 (IMPLEMENTED): the tool runtime (permission-gated, schema-validated,
 metadata-carrying tool execution with structured lifecycle events) and a set
@@ -313,6 +314,7 @@ from .providers import (
     ModelProvider,
     ModelRequest,
     ModelResponse,
+    OllamaProvider,
     OpenAIProvider,
     build_gateway,
     create_provider,
@@ -620,6 +622,7 @@ __all__ = [
     "MouseButton",
     "MoveFileTool",
     "ObservedCodeFile",
+    "OllamaProvider",
     "OpenAIProvider",
     "OptionalImageSupportError",
     "PatchCheckStatus",

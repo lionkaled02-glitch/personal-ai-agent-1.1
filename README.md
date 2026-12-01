@@ -4,7 +4,7 @@ A modular local personal AI agent for Windows with planning, tools, documents, m
 
 ## Included
 
-- **Model gateway:** mock/offline provider plus OpenAI-compatible provider and streaming.
+- **Model gateway:** mock/offline provider, OpenAI-compatible provider, and a local Ollama provider (no API key) — all with streaming and safe retry.
 - **Agent core:** planner → permission check → approval → tool execution → verification → durable checkpoint.
 - **Safety:** workspace boundary, bounded inputs/outputs, HIGH-risk approval, no unrestricted shell, prompt-injection boundary for retrieved content, sensitive-field redaction.
 - **Tasks:** SQLite persistence, idempotency keys, cancellation, resume, worker lifecycle, resource locks, audit/event cursor.
@@ -29,6 +29,8 @@ BROWSER_PROVIDER=none
 ```
 
 For Windows computer control use `COMPUTER_PROVIDER=windows` and install the optional Windows dependencies. For browser automation use `BROWSER_PROVIDER=playwright` and install Playwright plus its browser separately.
+
+For local model inference use `MODEL_PROVIDER=ollama` with `OLLAMA_MODEL=<already-pulled-model>` (and optionally `OLLAMA_BASE_URL`, default `http://localhost:11434`). No API key is needed; NOVA never pulls or downloads models — run `ollama pull <model>` yourself first. See `.env.example` for the full block.
 
 ## Windows
 

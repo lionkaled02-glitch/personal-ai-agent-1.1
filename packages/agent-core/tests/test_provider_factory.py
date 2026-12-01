@@ -6,6 +6,7 @@ import pytest
 from agent_core import (
     MockModelProvider,
     ModelGateway,
+    OllamaProvider,
     OpenAIProvider,
     ProviderConfigurationError,
     Settings,
@@ -87,6 +88,73 @@ class TestOpenAISelection:
         assert isinstance(gateway, ModelGateway)
         assert gateway.name == "mock"
         assert isinstance(gateway.provider, MockModelProvider)
+
+
+class TestOllamaSelection:
+    """Factory wiring for the local Ollama provider (no API key anywhere)."""
+
+    def test_ollama_selected_via_env_model(self) -> None:
+        settings = Settings(model_provider="ollama")
+        provider = create_provider(settings, env={"OLLAMA_MODEL": "llama3.2"})
+        assert isinstance(provider, OllamaProvider)
+        assert provider.name == "ollama"
+
+    def test_base_url_from_env_with_default(self) -> None:
+        settings = Settings(model_provider="ollama")
+        explicit = create_provider(
+            settings, env={"OLLAMA_MODEL": "phi3", "OLLAMA_BASE_URL": "http://10.0.0.5:11434"}
+        )
+        assert isinstance(explicit, OllamaProvider)
+        assert explicit._base_url == "http://10.0.0.5:11434"
+        defaulted = create_provider(settings, env={"OLLAMA_MODEL": "phi3"})
+        assert isinstance(defaulted, OllamaProvider)
+        assert defaulted._base_url == "http://localhost:11434"
+
+    def test_model_falls_back_to_generic_model_name(self) -> None:
+        settings = Settings(model_provider="ollama", model_name="mistral")
+        provider = create_provider(settings, env={})
+        assert isinstance(provider, OllamaProvider)
+
+    def test_ollama_model_wins_over_generic_model_name(self) -> None:
+        settings = Settings(model_provider="ollama", model_name="mistral")
+        provider = create_provider(settings, env={"OLLAMA_MODEL": "phi3"})
+        assert isinstance(provider, OllamaProvider)
+        assert provider._model == "phi3"
+
+    def test_missing_model_anywhere_is_rejected_naming_ollama_model(self) -> None:
+        settings = Settings(model_provider="ollama")
+        with pytest.raises(ProviderConfigurationError) as excinfo:
+            create_provider(settings, env={})
+        assert "OLLAMA_MODEL" in str(excinfo.value)
+        # Whitespace-only values are treated as missing, never echoed.
+        with pytest.raises(ProviderConfigurationError, match="OLLAMA_MODEL"):
+            create_provider(settings, env={"OLLAMA_MODEL": "   "})
+
+    def test_no_api_key_required(self) -> None:
+        # Local Ollama construction must succeed with an empty environment
+        # apart from the model name — no credential of any kind.
+        settings = Settings(model_provider="ollama")
+        provider = create_provider(settings, env={"OLLAMA_MODEL": "phi3"})
+        assert isinstance(provider, OllamaProvider)
+
+    def test_timeout_from_settings_reaches_provider(self) -> None:
+        settings = Settings(model_provider="ollama", model_timeout_s=30.0)
+        provider = create_provider(settings, env={"OLLAMA_MODEL": "phi3"})
+        assert isinstance(provider, OllamaProvider)
+        assert provider._timeout_s == 30.0
+
+    def test_build_gateway_wraps_ollama_provider(self) -> None:
+        settings = Settings(model_provider="ollama", model_max_retries=4)
+        gateway = build_gateway(settings, env={"OLLAMA_MODEL": "phi3"})
+        assert isinstance(gateway, ModelGateway)
+        assert gateway.name == "ollama"
+        assert isinstance(gateway.provider, OllamaProvider)
+
+    def test_unknown_provider_message_lists_ollama(self) -> None:
+        with pytest.raises(ProviderConfigurationError) as excinfo:
+            create_provider(Settings(model_provider="skynet"), env={})
+        message = str(excinfo.value)
+        assert "mock" in message and "openai" in message and "ollama" in message
 
 
 class TestSettingsIntegration:

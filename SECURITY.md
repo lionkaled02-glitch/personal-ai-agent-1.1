@@ -61,6 +61,14 @@ later) are modeled in the state machine but **NOT IMPLEMENTED** yet.
 - **Missing credentials fail cleanly.** Selecting `openai` without
   `OPENAI_API_KEY` raises a controlled `ProviderConfigurationError` naming
   the variable (never a value) — no crash, no network call, no invented key.
+- **Local Ollama needs no credentials at all.** `MODEL_PROVIDER=ollama`
+  reads only `OLLAMA_BASE_URL` / `OLLAMA_MODEL` (non-secret), never a key.
+  The stdlib HTTP client in `providers/ollama_provider.py` is the single
+  approved raw-network module in core source (file-scoped entry in
+  `NETWORK_CLIENT_ALLOWLIST`, test-verified); connection/timeout/5xx errors
+  map to retryable failures, missing models to a controlled
+  `ProviderConfigurationError` with an `ollama pull` hint, and all messages
+  are bounded and secret-free.
 - **Never expose secrets in logs or events.** See §3.
 
 Rules for contributors (mirrored in [AGENTS.md](AGENTS.md)):
@@ -856,3 +864,4 @@ issue (do not post secrets or proof-of-concept exploit details publicly).
 | Browser same-origin enforcement for HTTP requests and WebSocket handshakes in no-token mode; no CORS additions | IMPLEMENTED (Phase 0) |
 | WebSocket task-event pagination via durable cursor (no event loss beyond page 1; terminal drain before complete) | IMPLEMENTED (Phase 0) |
 | Cancellation of persisted tasks with no active worker; resume fail-fast on interrupted steps; resume failures persisted on the task | IMPLEMENTED (Phase 0) |
+| Local Ollama model provider: stdlib HTTP, no API key, bounded errors, streaming/JSON mode; sole file-scoped raw-network exception in core source | IMPLEMENTED (Phase 1) |
