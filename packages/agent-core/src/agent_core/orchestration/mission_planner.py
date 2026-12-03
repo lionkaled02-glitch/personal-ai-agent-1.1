@@ -6,12 +6,14 @@ creates tasks or runs tools.
 
 - **SIMPLE / MULTI**: a valid plan (``DecompositionOutcome.plan`` is set).
 - **TRANSIENT**: ``TransientProviderError`` after the gateway's own bounded
-  retries → ``decomposition_unavailable``, ``retryable=True``. Any other
-  plain ``ProviderError`` fails closed as ``decomposition_unavailable`` with
-  ``retryable=False``.
+  retries → ``decomposition_unavailable``, ``retryable=True``.
 - **CONFIG**: ``ProviderConfigurationError`` → ``provider_configuration``.
   The provider's own message (e.g. the Phase 1 ``ollama pull <model>`` hint)
   is preserved, bounded.
+- **PROVIDER_FAILURE**: any other ``ProviderError`` (malformed response,
+  rejected request, wrapped unexpected error) → ``provider_failure``,
+  ``retryable=False``. It is not treated as a temporary outage and is not
+  retried here; the gateway does not retry it either.
 - **INVALID**: at most ``MissionLimits.plan_repair_attempts`` repairs. The
   repair prompt carries validator codes only and never echoes model output.
 - **UNSAFE**: rejected immediately. Never repaired.
@@ -183,11 +185,11 @@ class ModelMissionPlanner:
                     DecompositionClass.CONFIG, model_calls=model_calls, message=str(exc)
                 )
             except ProviderError as exc:
+                # Unknown nature: fail closed, never retryable, never transient.
                 return _failure(
-                    DecompositionClass.TRANSIENT,
+                    DecompositionClass.PROVIDER_FAILURE,
                     model_calls=model_calls,
-                    retryable=False,
-                    message=f"model provider failed: {type(exc).__name__}",
+                    message=f"model provider failed: {exc}",
                 )
 
             verdict = validate_mission_plan(

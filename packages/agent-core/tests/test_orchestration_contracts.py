@@ -6,6 +6,7 @@ import pytest
 from agent_core.orchestration import (
     FAILURE_ERROR_CODES,
     HARD_MAX_SUBTASKS,
+    SUCCESS_CLASSES,
     UNSAFE_CODES,
     Capability,
     DecompositionClass,
@@ -247,12 +248,21 @@ _SINGLE = MissionPlan(mode="single", subtasks=(_spec("only", Capability.GENERAL)
         DecompositionClass.INVALID,
         DecompositionClass.UNSAFE,
         DecompositionClass.CONFIG,
+        DecompositionClass.PROVIDER_FAILURE,
     ],
 )
 def test_failure_outcomes_never_carry_a_plan(cls: DecompositionClass) -> None:
+    retryable = cls is DecompositionClass.TRANSIENT
     with pytest.raises(ValidationError, match="if and only if"):
-        DecompositionOutcome(classification=cls, plan=_SINGLE, error_code=FAILURE_ERROR_CODES[cls])
-    outcome = DecompositionOutcome(classification=cls, error_code=FAILURE_ERROR_CODES[cls])
+        DecompositionOutcome(
+            classification=cls,
+            plan=_SINGLE,
+            error_code=FAILURE_ERROR_CODES[cls],
+            retryable=retryable,
+        )
+    outcome = DecompositionOutcome(
+        classification=cls, error_code=FAILURE_ERROR_CODES[cls], retryable=retryable
+    )
     assert not outcome.ok and outcome.plan is None
 
 
@@ -272,10 +282,18 @@ def test_failure_error_codes_are_stable_and_only_transient_retries() -> None:
         DecompositionClass.INVALID: "invalid_mission_plan",
         DecompositionClass.UNSAFE: "unsafe_mission_plan",
         DecompositionClass.CONFIG: "provider_configuration",
+        DecompositionClass.PROVIDER_FAILURE: "provider_failure",
     }
+    # Every failure class has a code; success classes have none.
+    assert set(FAILURE_ERROR_CODES) == set(DecompositionClass) - SUCCESS_CLASSES
     with pytest.raises(ValidationError, match="error_code"):
         DecompositionOutcome(classification=DecompositionClass.UNSAFE, error_code="other")
-    for cls in (DecompositionClass.INVALID, DecompositionClass.UNSAFE, DecompositionClass.CONFIG):
+    for cls in (
+        DecompositionClass.INVALID,
+        DecompositionClass.UNSAFE,
+        DecompositionClass.CONFIG,
+        DecompositionClass.PROVIDER_FAILURE,
+    ):
         with pytest.raises(ValidationError, match="retryable"):
             DecompositionOutcome(
                 classification=cls, error_code=FAILURE_ERROR_CODES[cls], retryable=True
@@ -285,3 +303,22 @@ def test_failure_error_codes_are_stable_and_only_transient_retries() -> None:
         error_code="decomposition_unavailable",
         retryable=True,
     )
+
+
+def test_transient_must_be_retryable_and_provider_failure_never_is() -> None:
+    with pytest.raises(ValidationError, match="retryable"):
+        DecompositionOutcome(
+            classification=DecompositionClass.TRANSIENT,
+            error_code="decomposition_unavailable",
+            retryable=False,
+        )
+    failure = DecompositionOutcome(
+        classification=DecompositionClass.PROVIDER_FAILURE, error_code="provider_failure"
+    )
+    assert failure.retryable is False
+    assert failure.classification is not DecompositionClass.TRANSIENT
+    with pytest.raises(ValidationError, match="error_code"):
+        DecompositionOutcome(
+            classification=DecompositionClass.PROVIDER_FAILURE,
+            error_code="decomposition_unavailable",
+        )

@@ -26,7 +26,7 @@ That uncovered **five factual problems in v1's assumptions**. They are corrected
 | 1 | **Subtask cancellation** | v1 assumed `TaskManager.cancel(child)` stops a running child. **It cannot.** `manager.py::cancel` only (a) cancels queued futures, (b) denies a *pending approval*, or (c) cancels persisted rows with no worker. For a running task without a pending approval it returns `False`, and the API returns 409. The executor has **no cancellation check** at all. | (1) Every subtask is **submitted and registered through `TaskManager`** (future, persisted row, lineage row, and a cancel token all exist before any tool runs). (2) A new **cooperative cancellation token**, set via a scoped `ContextVar` (same pattern as `_permission_authorization_scope`), is checked at step boundaries in `Executor` and after planning in `Agent.run`. (3) Mission cancel = stop dispatching, then cascade to children (token + `broker.cancel_task` + `future.cancel`), then wait until all children are terminal, then mark the mission CANCELLED. | §3.4, §4.4 | §9.2 **C1–C10** |
 | 2 | **Approval lifecycle** | v1 did not define how a child's approval reaches the mission or the UI. Verified facts: approvals are keyed `(task_id, step_id)`. `api.py::approval_callback` mirrors `WAITING_FOR_USER` onto **the child row only**. The broker returns a bare `bool` (deny = expire = queue-full). Pending approvals are **in-memory only**. | The child keeps its existing approval flow unchanged. The orchestrator **relays** events (`SUBTASK_WAITING_FOR_APPROVAL`) and is the **sole writer** of mission state (mission is WAITING_FOR_USER while ≥1 child waits). `/approvals` gains **mission linkage and a bounded input preview**. Deny, expiry and a full queue are handled identically and fail closed: the mission is CANCELLED, with **no retry and no replan**. After a restart, approval is **re-requested**; it is never persisted and never auto-approved. | §4.5 | **A1–A10** |
 | 3 | **Coding permissions** | v1 capped the coding profile at MEDIUM, which excluded `coding_apply_patch`. That made the coding agent unable to edit. v1 also missed that **a single plan cannot carry a file's SHA-256 precondition**: the plan contract has no step-output references. | The coding profile's ceiling is **HIGH** and it includes `coding_apply_patch`. Definition: **the ceiling bounds what may be *requested*; it never grants anything.** Approval stays mandatory, enforced at **4 independent layers**. Editing uses an **inspect → edit** subtask pair: orchestrator result passing carries `source_sha256`/`size_bytes` from `coding_analyze_project` into the edit planner. | §4.2, §5.2 | **P1–P8** |
-| 4 | **Decomposition failure** | v1's D8 ("on failure, run as one subtask") could let a failed or unsafe plan **fall back to a broader execution**. | One unified policy with 5 classes: **SIMPLE** is a valid single-mode plan and not a failure. **TRANSIENT** → FAILED (retryable). **INVALID** → at most 1 repair, then FAILED. **UNSAFE** → FAILED immediately with no repair. **CONFIG** → FAILED with the Phase 1 hint. **No class ever falls back to generalist execution.** D8 is withdrawn and replaced by D8′. | §3.5 | **D-1–D-8** |
+| 4 | **Decomposition failure** | v1's D8 ("on failure, run as one subtask") could let a failed or unsafe plan **fall back to a broader execution**. | One unified policy with 5 classes: **SIMPLE** is a valid single-mode plan and not a failure. **TRANSIENT** → FAILED (retryable). **INVALID** → at most 1 repair, then FAILED. **UNSAFE** → FAILED immediately with no repair. **CONFIG** → FAILED with the Phase 1 hint. *(M1 review, §0.3: a sixth class **PROVIDER_FAILURE** → FAILED, never retryable.)* **No class ever falls back to generalist execution.** D8 is withdrawn and replaced by D8′. | §3.5 | **D-1–D-8** |
 | 5 | **Persistent parent-child relationship** | v1 put links inside the Task payload. **`Agent.run` builds a fresh `Task` (`agent.py:316-318`) and its checkpoint overwrites the placeholder row**, so any lineage stored in the payload would be lost. | A new authoritative SQLite table **`task_lineage`** (`task_id`, `kind`, `mission_id`, `parent_task_id`, `subtask_id`, `capability`, `depends_on`, `attempt`, `created_at`, `UNIQUE(mission_id, subtask_id, attempt)`). It is written **in the same transaction** as the child placeholder. Plus **`mission_plan_revisions`** for replans. **No change to the `Task` model.** Restart recovery reconciles **only from SQLite**. | §4.3, §4.6 | **L1–L8** |
 | 6 | **Central orchestrator** | v1 described it mostly as a scheduler. | The orchestrator's responsibilities are now explicit and each is tested: **plan → validate → dispatch → dependency gating → result passing → bounded retry/replan → synthesis → verification**. It structurally **cannot execute tools**: it has no registry and no runtime, and this is checked by a static test. | §3.2, §3.3, §3.6 | **O1–O10** |
 
@@ -81,6 +81,23 @@ Existing tests such as `test_recover_pauses_nonterminal_tasks` and
 
 **When:** implemented in **M2a** with RA1–RA5 and RA8 for plain tasks as well. **M1 does not implement it.**
 M1 touches no existing module (no `executor.py`, `agent.py`, TaskManager, TaskStore or API change).
+
+### 0.3 M1 review correction: generic `ProviderError` is its own class
+
+The M1 review found that M1 mapped a generic `ProviderError` to TRANSIENT with `retryable=false`. That mixed
+a real temporary outage with a provider failure of unknown nature. The project's provider-error hierarchy
+(`errors.py`, verified) is flat:
+
+| Exception | Meaning (per `errors.py` and the adapters) | Gateway behavior | Decomposition class |
+| --- | --- | --- | --- |
+| `TransientProviderError` | timeout, connection error, 429, 5xx | retried with backoff (`MODEL_MAX_RETRIES`) | **TRANSIENT**, always retryable |
+| `ProviderConfigurationError` | unknown provider, missing credentials, model not pulled, 401/403/404 | fail fast | **CONFIG** |
+| plain `ProviderError` | malformed or non-JSON response, missing content, other 4xx, Ollama error body, unexpected exception wrapped by the gateway, mock without a scripted response | fail fast (documented "non-transient by default") | **PROVIDER_FAILURE** (new), `provider_failure`, never retryable |
+
+No other class in the code base derives from `ProviderError`. The tool-provider errors (browser, coding,
+vision, voice, media, computer) belong to separate hierarchies and never reach mission decomposition.
+`DecompositionOutcome` now enforces **`retryable` ⇔ TRANSIENT**, so a transient outage is always retryable
+and no other class can claim to be. Provider adapters and the gateway are unchanged.
 
 ---
 
@@ -218,7 +235,7 @@ POST /missions {request} ── Phase 0 middleware (Bearer + origin) ──► T
 
 Orchestrator.run(mission)   [mission-pool thread, inside cancellation_scope(mission_token)]
  1 PLAN       CREATED→PLANNING. MissionPlanner → ModelGateway (same retry/timeout as today).
- 2 VALIDATE   validate_mission_plan → SIMPLE / multi OK │ INVALID → ≤1 repair │ UNSAFE/TRANSIENT/CONFIG → FAILED
+ 2 VALIDATE   validate_mission_plan → SIMPLE / multi OK │ INVALID → ≤1 repair │ UNSAFE/TRANSIENT/CONFIG/PROVIDER_FAILURE → FAILED
               (§3.5). Plan revision 1 saved. One mission TaskStep per subtask
               (id=subtask_id, tool_name="subtask", input=SubTaskSpec). PLANNING→RUNNING. MISSION_PLANNED.
  3 DISPATCH   loop while not done:
@@ -354,12 +371,15 @@ Classification happens in the orchestrator, after the gateway's own bounded retr
 | Class | How it is detected | Handling | Repair? | Generalist fallback? |
 | --- | --- | --- | --- | --- |
 | **SIMPLE** (not a failure) | Valid plan with `mode="single"` and exactly 1 subtask | Run as one subtask with the planned capability. `general` is allowed **only** here (§4.2). This is the normal success path, with normal events. | n/a | n/a (the planner's validated classification) |
-| **TRANSIENT** | `ProviderTransientError` / timeout / connection after `MODEL_MAX_RETRIES` | Mission FAILED, `error_code="decomposition_unavailable"`, `retryable=true`. No subtasks exist. The user re-submits. (PLANNING→PAUSED is not a legal transition and is not added.) | no | **no** |
+| **TRANSIENT** | `TransientProviderError` **only** (timeout / connection / 429 / 5xx) after `MODEL_MAX_RETRIES` | Mission FAILED, `error_code="decomposition_unavailable"`, `retryable=true` (always; enforced by the contract). No subtasks exist. The user re-submits. (PLANNING→PAUSED is not a legal transition and is not added.) | no | **no** |
 | **INVALID** | JSON parse error, schema error, empty plan, duplicate ids, unknown `depends_on`, cycle, count > `NOVA_MAX_SUBTASKS`, `mode` and subtask count disagree | **≤ `NOVA_PLAN_REPAIR_ATTEMPTS` (default 1, max 2)** re-asks. The repair prompt carries **validator codes only, never echoed model output**. The repaired plan is fully re-validated. Still invalid → FAILED `invalid_mission_plan` | yes, bounded | **no** |
 | **UNSAFE** | Capability unknown or not enabled (e.g. `browser` with no provider), `general` in multi mode, nesting/orchestration requests, tool names outside a profile (if the plan names tools), `resource_keys` outside the allowed scheme, objective over the length cap | **FAILED immediately**, `unsafe_mission_plan` + `MISSION_PLAN_REJECTED{codes}`. **No repair.** A security rejection is never negotiated with the model. | **no** | **no** |
 | **CONFIG** | `ProviderConfigurationError` (e.g. Ollama model not pulled) | FAILED `provider_configuration` with the existing Phase 1 `ollama pull <requested model>` hint | no | **no** |
+| **PROVIDER_FAILURE** (M1 review) | Any other `ProviderError`: nature unknown (malformed response, rejected request, unexpected error wrapped by the gateway). The gateway does not retry it | FAILED `provider_failure`, `retryable=false`, bounded provider message. **Not** reported as a temporary outage, and not retried by the decomposer | no | **no** |
 
-Invariant (tested by D-8): **on every failure class the specialist factory is never invoked**. A failed
+Invariant (tested by D-8): **on every failure class the specialist factory is never invoked**. Contract
+invariants: a plan is present **iff** the class is SIMPLE or MULTI, and `retryable` is true **iff** the
+class is TRANSIENT. A failed
 or rejected plan therefore cannot reach any execution. `MockMissionPlanner` returns `mode="single"` for
 unrecognized requests, which is its deterministic *classification* and not a fallback. **v1's D8 is withdrawn.**
 
@@ -824,7 +844,7 @@ You approved the direction of D1–D8 in principle. The v2 revisions and new dec
 | D5 | Media | Permissioned tools over `CreationService` in M4 |
 | D6 | `coding_worker` subprocess | Keep unwired |
 | D7 | Routing | `NOVA_MODEL_<CAPABILITY>` overrides (§6) |
-| **D8′** | Decomposition failure | §3.5 five-class policy. **No generalist fallback on any failure.** INVALID gets ≤1 repair. UNSAFE gets no repair. (v1 D8 withdrawn) |
+| **D8′** | Decomposition failure | §3.5 failure policy (TRANSIENT, INVALID, UNSAFE, CONFIG, PROVIDER_FAILURE; the last one added by the M1 review, §0.3). **No generalist fallback on any failure.** INVALID gets ≤1 repair. UNSAFE gets no repair. (v1 D8 withdrawn) |
 | D9 | ZIP | **PENDING INPUT** |
 | **D10** | Cooperative cancellation | `CancellationToken` + `cancellation_scope` ContextVar. Additive checks in `executor.py`/`agent.py` (no-op without a scope) |
 | **D11** | Cancellation scope | Honor tokens only for missions and subtasks in Phase 2. Plain-task cancel stays byte-identical to Phase 0. Extending to plain tasks = a separate later decision |
@@ -909,7 +929,8 @@ no sleeps-as-synchronization: waits use bounded `Event.wait` and terminal-state 
 | D-5 | `test_unsafe_plan_rejected_without_repair` | parametrized: disabled `browser`, `general` in multi, nesting request, out-of-profile tool name → exactly **1** planner call, FAILED `unsafe_mission_plan`, `MISSION_PLAN_REJECTED` |
 | D-6 | `test_cycle_and_unknown_dependency_invalid` | classified INVALID (repairable), never UNSAFE |
 | D-7 | `test_config_error_surfaces_pull_hint` | missing Ollama model → FAILED `provider_configuration`, message names the requested model |
-| D-8 | `test_no_failure_class_reaches_execution` | parametrized over TRANSIENT/INVALID/UNSAFE/CONFIG: the `specialist_factory` spy is **never called** (in particular, never with `general`) |
+| D-8 | `test_no_failure_class_reaches_execution` | parametrized over TRANSIENT/INVALID/UNSAFE/CONFIG/PROVIDER_FAILURE: the `specialist_factory` spy is **never called** (in particular, never with `general`) |
+| D-9 | `test_generic_provider_error_is_provider_failure_not_transient` + `test_generic_provider_error_is_not_retried_through_the_gateway` (M1 review) | generic `ProviderError` → FAILED `provider_failure`, `retryable=false`, never TRANSIENT; exactly 1 provider call through `ModelGateway(max_retries=3)` with 0 backoff sleeps, while `TransientProviderError` is retried 3 times and reported as TRANSIENT/retryable |
 
 **Point 5: persistent lineage & recovery**
 

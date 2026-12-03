@@ -349,7 +349,18 @@ UNSAFE_CODES: frozenset[PlanRejectionCode] = frozenset(
 
 
 class DecompositionClass(StrEnum):
-    """The five-class decomposition policy (§3.5) plus the multi success."""
+    """Decomposition classes (§3.5): two successes and five failure classes.
+
+    Provider failures are split by the existing ``ProviderError`` hierarchy:
+
+    - ``TRANSIENT``: ``TransientProviderError`` only (timeout, connection,
+      429/5xx) after the gateway's retries. Always retryable.
+    - ``CONFIG``: ``ProviderConfigurationError`` only. Never retryable.
+    - ``PROVIDER_FAILURE``: any other ``ProviderError``. Its nature is not
+      known (malformed response, rejected request, wrapped unexpected
+      error), and the gateway documents it as non-transient, so it is never
+      retryable and never reported as a temporary outage.
+    """
 
     SIMPLE = "simple"  # valid single-mode plan: success, not a failure
     MULTI = "multi"  # valid multi-mode plan: success
@@ -357,6 +368,7 @@ class DecompositionClass(StrEnum):
     INVALID = "invalid"
     UNSAFE = "unsafe"
     CONFIG = "config"
+    PROVIDER_FAILURE = "provider_failure"
 
 
 SUCCESS_CLASSES: frozenset[DecompositionClass] = frozenset(
@@ -369,6 +381,7 @@ FAILURE_ERROR_CODES: dict[DecompositionClass, str] = {
     DecompositionClass.INVALID: "invalid_mission_plan",
     DecompositionClass.UNSAFE: "unsafe_mission_plan",
     DecompositionClass.CONFIG: "provider_configuration",
+    DecompositionClass.PROVIDER_FAILURE: "provider_failure",
 }
 
 
@@ -407,8 +420,10 @@ class DecompositionOutcome(BaseModel):
         else:
             if self.error_code != FAILURE_ERROR_CODES[self.classification]:
                 raise ValueError("error_code does not match the failure class")
-            if self.retryable and self.classification is not DecompositionClass.TRANSIENT:
-                raise ValueError("only transient failures may be retryable")
+            # Retryable if and only if transient: a transient outage is always
+            # retryable, and no other failure class may claim to be.
+            if self.retryable != (self.classification is DecompositionClass.TRANSIENT):
+                raise ValueError("retryable must be true for transient failures and only for them")
         return self
 
     @property

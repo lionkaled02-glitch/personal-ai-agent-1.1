@@ -24,6 +24,7 @@ from agent_core.orchestration import (
     SpecialistProfile,
 )
 from agent_core.providers.base import ModelProvider, ModelRequest, ModelResponse
+from agent_core.providers.gateway import ModelGateway
 from agent_core.providers.mock import MockModelProvider
 
 ENABLED: dict[Capability, SpecialistProfile] = {
@@ -149,7 +150,7 @@ def test_request_uses_structured_output_with_enabled_capabilities_only() -> None
 
 
 # --------------------------------------------------------------------------- #
-# TRANSIENT / CONFIG
+# TRANSIENT / CONFIG / PROVIDER_FAILURE
 # --------------------------------------------------------------------------- #
 
 
@@ -163,12 +164,59 @@ def test_d2_transient_failure_is_retryable_without_extra_calls() -> None:
     assert provider.calls == 1 and outcome.model_calls == 1
 
 
-def test_plain_provider_error_fails_closed_non_retryable() -> None:
-    provider = RaisingProvider(ProviderError("unexpected"))
-    outcome = ModelMissionPlanner(provider).plan("do it", ENABLED)
+@pytest.mark.parametrize(
+    "exc",
+    [
+        ProviderError("Ollama response missing 'message' (malformed response)"),
+        ProviderError("Ollama rejected the request (status 400): bad option"),
+        ProviderError("provider 'x' failed: RuntimeError: boom"),
+    ],
+    ids=["malformed", "rejected_4xx", "wrapped_unexpected"],
+)
+def test_generic_provider_error_is_provider_failure_not_transient(exc: ProviderError) -> None:
+    provider = RaisingProvider(exc)
+    planner = ModelMissionPlanner(provider, limits=MissionLimits(plan_repair_attempts=2))
+    outcome = planner.plan("do it", ENABLED)
+    assert outcome.classification is DecompositionClass.PROVIDER_FAILURE
+    assert outcome.error_code == "provider_failure"
+    assert outcome.error_code != "decomposition_unavailable"
+    assert outcome.retryable is False
+    assert outcome.plan is None and not outcome.ok
+    # Not retried by the decomposer, even with a repair budget available.
+    assert provider.calls == 1 and outcome.model_calls == 1
+    assert outcome.message is not None and str(exc) in outcome.message
+
+
+def test_generic_provider_error_is_not_retried_through_the_gateway() -> None:
+    """Through the real gateway: generic errors fail fast, transient ones retry."""
+    sleeps: list[float] = []
+    generic = RaisingProvider(ProviderError("Ollama error: unsupported request"))
+    gateway = ModelGateway(generic, max_retries=3, sleep=sleeps.append)
+    outcome = ModelMissionPlanner(gateway).plan("do it", ENABLED)
+    assert outcome.classification is DecompositionClass.PROVIDER_FAILURE
+    assert outcome.retryable is False
+    assert generic.calls == 1 and sleeps == []
+
+    transient = RaisingProvider(TransientProviderError("connection refused"))
+    gateway = ModelGateway(transient, max_retries=3, sleep=sleeps.append)
+    outcome = ModelMissionPlanner(gateway).plan("do it", ENABLED)
     assert outcome.classification is DecompositionClass.TRANSIENT
-    assert outcome.error_code == "decomposition_unavailable"
-    assert outcome.retryable is False and outcome.plan is None
+    assert outcome.retryable is True
+    assert transient.calls == 4 and len(sleeps) == 3
+
+
+def test_unexpected_exception_wrapped_by_gateway_is_provider_failure() -> None:
+    provider = RaisingProvider(RuntimeError("socket closed unexpectedly"))
+    gateway = ModelGateway(provider, max_retries=2, sleep=lambda _s: None)
+    outcome = ModelMissionPlanner(gateway).plan("do it", ENABLED)
+    assert outcome.classification is DecompositionClass.PROVIDER_FAILURE
+    assert outcome.retryable is False and provider.calls == 1
+
+
+def test_provider_failure_message_is_bounded() -> None:
+    provider = RaisingProvider(ProviderError("y" * 5000))
+    outcome = ModelMissionPlanner(provider).plan("do it", ENABLED)
+    assert outcome.message is not None and len(outcome.message) <= 500
 
 
 def test_d7_config_error_preserves_pull_hint() -> None:
@@ -271,12 +319,13 @@ def test_repair_that_turns_unsafe_stops_immediately() -> None:
     [
         lambda: ModelMissionPlanner(RaisingProvider(TransientProviderError("t"))),
         lambda: ModelMissionPlanner(RaisingProvider(ProviderConfigurationError("c"))),
+        lambda: ModelMissionPlanner(RaisingProvider(ProviderError("p"))),
         lambda: ModelMissionPlanner(MockModelProvider(responses=[MALFORMED])),
         lambda: ModelMissionPlanner(
             MockModelProvider(responses=[UNSAFE_PLANS["general_in_multi"]])
         ),
     ],
-    ids=["transient", "config", "invalid", "unsafe"],
+    ids=["transient", "config", "provider_failure", "invalid", "unsafe"],
 )
 def test_d8_no_failure_class_yields_a_plan(make: Any) -> None:
     outcome = make().plan("do it", ENABLED)
