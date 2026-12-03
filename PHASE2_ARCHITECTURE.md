@@ -1,14 +1,39 @@
-# NOVA AUTONOMOUS — Phase 2 Architecture Design Review
+# NOVA AUTONOMOUS — Phase 2 Architecture Design Review (v2)
 
-**Status:** DESIGN REVIEW ONLY — no code has been written or changed for Phase 2.
-**Baseline:** branch `arena/479d1605-personal-ai-agent-1-1` @ `259f8c3` (Phase 0 + Phase 1 complete,
-gates: pytest **1009 passed / 5 skipped**, mypy strict **0 issues / 203 files**, ruff + format clean).
-**Constraint honored:** one unified system, one central orchestrator, no second agent engine,
-no changes to existing files in this task.
+**Status:** DESIGN REVIEW ONLY. No Phase 2 code has been written. No existing files have been changed
+(this document is the only file touched).
+**Baseline:** branch `arena/479d1605-personal-ai-agent-1-1` @ `28291e0` (v1 of this document on top of
+Phase 0 + Phase 1 `259f8c3`). Gates: pytest **1009 passed / 5 skipped**, mypy strict **0 issues / 203 files**,
+ruff + format clean.
+**Constraints honored:** one unified system, **one central orchestrator**, **no second execution engine**.
+Phase 0 (API security, cancel/resume rules), Phase 1 (Ollama provider + file-scoped `urllib.request`
+allowlist) and the permission system stay intact.
 
-> **Input note:** `nova-agent-source.zip` was requested for the reuse analysis (§7) but is **not
-> present** in the workspace, git history, or filesystem. Per your instruction this report proceeds
-> without it; §7 is a ready-to-fill template that will be completed the moment the ZIP is provided.
+> **Input note:** `nova-agent-source.zip` is **still not present**. §7 remains **PENDING INPUT**.
+
+---
+
+## 0. Revision v2: response to review
+
+Six points were raised against v1. Before revising, every affected interface was re-read in the source.
+That uncovered **five factual problems in v1's assumptions**. They are corrected below and listed in
+§11 (interface-conflict review).
+
+| # | Review point | v1 problem (verified in code) | v2 resolution | Where | Acceptance tests |
+| --- | --- | --- | --- | --- | --- |
+| 1 | **Subtask cancellation** | v1 assumed `TaskManager.cancel(child)` stops a running child. **It cannot.** `manager.py::cancel` only (a) cancels queued futures, (b) denies a *pending approval*, or (c) cancels persisted rows with no worker. For a running task without a pending approval it returns `False`, and the API returns 409. The executor has **no cancellation check** at all. | (1) Every subtask is **submitted and registered through `TaskManager`** (future, persisted row, lineage row, and a cancel token all exist before any tool runs). (2) A new **cooperative cancellation token**, set via a scoped `ContextVar` (same pattern as `_permission_authorization_scope`), is checked at step boundaries in `Executor` and after planning in `Agent.run`. (3) Mission cancel = stop dispatching, then cascade to children (token + `broker.cancel_task` + `future.cancel`), then wait until all children are terminal, then mark the mission CANCELLED. | §3.4, §4.4 | §9.2 **C1–C10** |
+| 2 | **Approval lifecycle** | v1 did not define how a child's approval reaches the mission or the UI. Verified facts: approvals are keyed `(task_id, step_id)`. `api.py::approval_callback` mirrors `WAITING_FOR_USER` onto **the child row only**. The broker returns a bare `bool` (deny = expire = queue-full). Pending approvals are **in-memory only**. | The child keeps its existing approval flow unchanged. The orchestrator **relays** events (`SUBTASK_WAITING_FOR_APPROVAL`) and is the **sole writer** of mission state (mission is WAITING_FOR_USER while ≥1 child waits). `/approvals` gains **mission linkage and a bounded input preview**. Deny, expiry and a full queue are handled identically and fail closed: the mission is CANCELLED, with **no retry and no replan**. After a restart, approval is **re-requested**; it is never persisted and never auto-approved. | §4.5 | **A1–A10** |
+| 3 | **Coding permissions** | v1 capped the coding profile at MEDIUM, which excluded `coding_apply_patch`. That made the coding agent unable to edit. v1 also missed that **a single plan cannot carry a file's SHA-256 precondition**: the plan contract has no step-output references. | The coding profile's ceiling is **HIGH** and it includes `coding_apply_patch`. Definition: **the ceiling bounds what may be *requested*; it never grants anything.** Approval stays mandatory, enforced at **4 independent layers**. Editing uses an **inspect → edit** subtask pair: orchestrator result passing carries `source_sha256`/`size_bytes` from `coding_analyze_project` into the edit planner. | §4.2, §5.2 | **P1–P8** |
+| 4 | **Decomposition failure** | v1's D8 ("on failure, run as one subtask") could let a failed or unsafe plan **fall back to a broader execution**. | One unified policy with 5 classes: **SIMPLE** is a valid single-mode plan and not a failure. **TRANSIENT** → FAILED (retryable). **INVALID** → at most 1 repair, then FAILED. **UNSAFE** → FAILED immediately with no repair. **CONFIG** → FAILED with the Phase 1 hint. **No class ever falls back to generalist execution.** D8 is withdrawn and replaced by D8′. | §3.5 | **D-1–D-8** |
+| 5 | **Persistent parent-child relationship** | v1 put links inside the Task payload. **`Agent.run` builds a fresh `Task` (`agent.py:316-318`) and its checkpoint overwrites the placeholder row**, so any lineage stored in the payload would be lost. | A new authoritative SQLite table **`task_lineage`** (`task_id`, `kind`, `mission_id`, `parent_task_id`, `subtask_id`, `capability`, `depends_on`, `attempt`, `created_at`, `UNIQUE(mission_id, subtask_id, attempt)`). It is written **in the same transaction** as the child placeholder. Plus **`mission_plan_revisions`** for replans. **No change to the `Task` model.** Restart recovery reconciles **only from SQLite**. | §4.3, §4.6 | **L1–L8** |
+| 6 | **Central orchestrator** | v1 described it mostly as a scheduler. | The orchestrator's responsibilities are now explicit and each is tested: **plan → validate → dispatch → dependency gating → result passing → bounded retry/replan → synthesis → verification**. It structurally **cannot execute tools**: it has no registry and no runtime, and this is checked by a static test. | §3.2, §3.3, §3.6 | **O1–O10** |
+
+**Honesty correction to v1 §3.1 principle 3:** v1 said "no edits to planner/executor semantics". Point 1
+**requires small, additive, default-off hooks** in `executor.py` and `agent.py`: a cancellation check that
+is a no-op when no scope is set. Phase 2 also changes `task_manager/manager.py`, `task_manager/store.py`,
+`events.py`, `config.py` and `api.py` additively. **Unchanged:** `planner.py`, `providers/*` (including
+`ollama_provider.py`), `providers/gateway.py`, `tool_runtime.py`, `tools.py`, `permissions.py`,
+`approval/broker.py`, `tasks.py`, and all tool packs. The full list is in §3.2.
 
 ---
 
@@ -76,7 +101,7 @@ request → Agent.run() → ContextBuilder → Planner.plan() → Plan → Execu
 | 2 | Specialist agent architecture (coding/research/security/browser/files/media): registration, capability declarations, I/O contracts, dispatch | ❌ tools exist but every request sees ALL tools in one prompt; no profiles | **NEW: `SpecialistProfile` registry + subset dispatch** |
 | 3 | Reuse planner/executor without duplication | ✅ both are per-task components; `Agent.__init__` is public and accepts a pre-built `ToolRegistry` | reuse via composition (no fork) |
 | 4 | Shared context & memory, no cross-task leakage | ✅ per-`Agent.run` `ContextBuilder` retrieval; explicit memory; bounded/untrusted formatting. ❌ **conversation history does not exist** (requests are single-shot); no mission-scoped context object | **NEW: `MissionContext` (bounded brief + dependency outputs); conversation history = decision D4** |
-| 5 | Execution control: budgets, cancel/pause/resume, checkpoints, approvals, structured events | ✅ mostly: `AutonomousLimits`, `TaskManager.cancel/resume`, `checkpoint=store.save`, `ApprovalBroker`, full `EventType` set; `PAUSED`/`TASK_PAUSED` modeled but not driven (only `WAITING_FOR_USER` is) | **NEW: mission-level budgets + cancel cascade + mission resume rules** |
+| 5 | Execution control: budgets, cancel/pause/resume, checkpoints, approvals, structured events | ⚠️ partial: `AutonomousLimits`, `checkpoint=store.save`, `ApprovalBroker`, full `EventType` set. **`TaskManager.cancel` cannot stop a running task unless an approval is pending** (no cooperative cancellation; v2 correction, §11 K1). `resume` refuses tasks with a RUNNING step (§11 K3). `PAUSED` is only set by `recover_incomplete` | **NEW: cooperative cancellation token, mission budgets, cancel cascade, mission resume reconcile** |
 | 6 | Model routing per capability via gateway | ✅ gateway/factory/provider abstraction + Phase 1 Ollama; ❌ one model per provider instance, no routing table | **NEW: config-driven routing (D7)** |
 | 7 | Security boundaries preserved | ✅ Phase 0 middleware, permission system, `ToolRuntime` backstop, static boundary tests, Ollama file-scoped allowlist | enforce per-specialist allowlists on top (no new network, no shell) |
 | 8 | Reuse map from `nova-agent-source.zip` | ⛔ ZIP not found | **PENDING INPUT — §7 template** |
@@ -86,162 +111,411 @@ request → Agent.run() → ContextBuilder → Planner.plan() → Plan → Execu
 
 ## 3. Proposed component design & execution flow
 
-### 3.1 Design principles (derived from your constraints + AGENTS.md)
+### 3.1 Design principles
 
-1. **One engine.** Specialists are *configured instances of the existing `Agent`* (public constructor, subset registry) — never a new loop. The mission runs the existing `Task`/`TaskStore`/`EventBus`/`ApprovalBroker`.
-2. **One orchestrator.** A new `Orchestrator` component replaces nothing; it sits *above* `Agent` exactly like `TaskManager` does, and is the only thing that dispatches subtasks.
-3. **Additive only.** New subpackage `agent_core/orchestration/`; new `EventType` members; new additive `Settings` fields; new API route; no edits to planner/executor/tool runtime semantics.
-4. **Fail-closed everywhere.** Invalid mission plans never dispatch; unknown capabilities fail planning; permission ceilings strip tools *before* the planner sees them; approval/expiry behavior unchanged.
-5. **Offline-first.** Everything testable with `MockModelProvider` + `MockMissionPlanner`; live Ollama strictly opt-in; no new dependencies (stdlib + pydantic only).
+1. **One engine.** A specialist is a *configured instance of the existing `Agent`*: a public constructor, a
+   subset `ToolRegistry`, the shared `PermissionManager` policy, and a wrapped planner. It is never a new loop.
+   Every subtask is a real `Task` executed by the unchanged `Agent.run → Executor → ToolRuntime` path.
+2. **One orchestrator.** `Orchestrator` is the only component that plans missions, dispatches subtasks,
+   passes results, replans and synthesizes. It owns the mission row and is its **sole writer**.
+   It has **no `ToolRegistry` and no `ToolRuntime`**, so it cannot run tools.
+3. **One registration authority.** Every subtask is created, registered (future + cancel token + lineage)
+   and cancelled through `TaskManager`. Nothing runs `Agent.run` outside it.
+4. **Durable-first.** Anything needed after a restart (lineage, plan revisions, step progress) is in SQLite
+   *before* the action it describes. In-memory state is a cache, never the source of truth.
+5. **Fail-closed and no widening.** No failure path runs work with more tools, a higher ceiling or fewer
+   approvals than the validated plan granted.
+6. **Additive and default-off.** New hooks are no-ops when unused. With no mission submitted, every existing
+   code path behaves byte-for-byte as today; the existing 1009 tests stay unchanged.
+7. **Offline-first.** Everything is testable with `MockModelProvider` and `MockMissionPlanner`. Live Ollama is
+   opt-in. **No new dependencies** (stdlib + pydantic). **No model downloads.**
 
-### 3.2 New components (proposed — `packages/agent-core/src/agent_core/orchestration/`)
+### 3.2 Component inventory (new vs changed vs unchanged)
+
+**New** (`packages/agent-core/src/agent_core/orchestration/`, plus one core module):
+
+| File | Responsibility |
+| --- | --- |
+| `cancellation.py` (in `agent_core/`) | `CancellationToken` (wraps `threading.Event`, records a `reason`), `cancellation_scope(token)` context manager, `current_cancellation() -> CancellationToken | None` (a `ContextVar`, same pattern as `permissions._permission_authorization_scope`) |
+| `orchestration/contracts.py` | `Capability`, `SpecialistProfile`, `SubTaskSpec`, `MissionPlan` (`mode: "single" | "multi"`), `MissionLimits`, `mission_json_schema()`, `PlanRejection` codes |
+| `orchestration/validation.py` | `validate_mission_plan(plan, enabled_capabilities, limits) -> Valid | Invalid(codes) | Unsafe(codes)`: pure and deterministic (§3.5) |
+| `orchestration/specialists.py` | `SpecialistRegistry`, `BUILTIN_PROFILES`, `effective_tools(profile, registry)`, `build_specialist_agent(profile, mission_ctx, …)`, and the policy invariant check (§5.2) |
+| `orchestration/mission_planner.py` | `MissionPlanner` Protocol, `ModelMissionPlanner` (via the existing `ModelGateway`, JSON contract), `MockMissionPlanner` (deterministic) |
+| `orchestration/context.py` | `MissionContext` (mission id, objective, bounded dependency results), `MissionAwarePlanner` (wraps the specialist's `ModelPlanner`, appends an `UNTRUSTED DEPENDENCY RESULTS` block to the planner's `context=` argument) |
+| `orchestration/synthesis.py` | `MissionSynthesizer` (one gateway call with bounded, labeled inputs, plus a deterministic aggregation fallback), `MissionVerifier` (deterministic, reads children **from the store**) |
+| `orchestration/orchestrator.py` | `Orchestrator.run(mission)`, `.resume(mission)`: the lifecycle in §3.3 |
+
+**Changed additively** (all default-off):
+
+| File | Change | Why unavoidable |
+| --- | --- | --- |
+| `executor.py` | `_execute_remaining`: before each non-completed step, and again after an approval is granted but before `ToolRuntime`, `if (tok := current_cancellation()) and tok.is_set(): step PENDING→CANCELLED; _cancel_task(...)` with `error_code="task_cancelled"`, `reason=tok.reason` | Point 1: no cancellation path exists for a running task (§11 K1) |
+| `agent.py` | `run()`: check the token after planning returns and before `executor.execute` (PLANNING→CANCELLED is a legal transition) | Same. The model call itself is not interruptible (bounded by `MODEL_TIMEOUT_S`) |
+| `task_manager/manager.py` | cancel-token registry; dedicated **mission pool** and **subtask pool**; `submit_mission`, `submit_subtask`, `wait_subtasks`; lineage-aware `cancel`/`resume`; `specialist_factory` constructor parameter (optional) | Points 1 and 5; also avoids a pool deadlock (§11 K4) |
+| `task_manager/store.py` | tables `task_lineage`, `mission_plan_revisions` (`CREATE TABLE IF NOT EXISTS`); `create_subtask(placeholder, lineage)` (single transaction), `lineage(task_id)`, `children(mission_id)`, `save_plan_revision(...)` | Point 5 (§11 K2) |
+| `events.py` | additive `EventType` members (§3.7) | UI and audit |
+| `config.py` | additive `NOVA_*` settings (§3.6, §6), all optional with safe defaults | budgets and routing |
+| `apps/backend/src/api.py` | `POST /missions`, `GET /missions/{id}`, `/approvals` enrichment, lineage-aware cancel/resume responses, specialist factory wiring | Points 2 and 5 |
+| `apps/frontend/index.html` | RTL mission panel (M5), extended in place | UI |
+
+**Unchanged:** `planner.py`, `tasks.py` (Task/TaskStep models and transition maps), `tools.py`, `tool_runtime.py`,
+`permissions.py`, `approval/broker.py`, `providers/*` (including `ollama_provider.py`, `gateway.py`, `factory.py`),
+all tool packs, `rag/context.py`, memory and documents, `_SecurityMiddleware`, `NETWORK_CLIENT_ALLOWLIST`.
+
+### 3.3 Mission lifecycle (end-to-end)
 
 ```
-orchestration/
-├── __init__.py            # exports only
-├── contracts.py           # Capability(StrEnum), SpecialistProfile, SubTaskSpec, MissionPlan,
-│                          #   mission_json_schema() — Pydantic, mirrors planner.py pattern (D11)
-├── specialists.py         # SpecialistRegistry + BUILTIN_PROFILES + build_specialist_agent()
-│                          #   (subset ToolRegistry + SHARED stores/bus/permissions/checkpoint)
-├── mission_planner.py     # MissionPlanner Protocol + ModelMissionPlanner (gateway JSON contract)
-│                          #   + MockMissionPlanner (deterministic tests / mock provider default)
-└── orchestrator.py        # Orchestrator: plan → validate → schedule DAG → dispatch → track →
-                           #   synthesize → verify; budgets; cancel/resume hooks
+POST /missions {request} ── Phase 0 middleware (Bearer + origin) ──► TaskManager.submit_mission(request, idem_key)
+   • mission placeholder Task saved + task_lineage(kind='mission', mission_id=id, parent_task_id=NULL) ─ one txn
+   • mission CancellationToken registered; future on the MISSION pool (never the plain-task pool)
+
+Orchestrator.run(mission)   [mission-pool thread, inside cancellation_scope(mission_token)]
+ 1 PLAN       CREATED→PLANNING. MissionPlanner → ModelGateway (same retry/timeout as today).
+ 2 VALIDATE   validate_mission_plan → SIMPLE / multi OK │ INVALID → ≤1 repair │ UNSAFE/TRANSIENT/CONFIG → FAILED
+              (§3.5). Plan revision 1 saved. One mission TaskStep per subtask
+              (id=subtask_id, tool_name="subtask", input=SubTaskSpec). PLANNING→RUNNING. MISSION_PLANNED.
+ 3 DISPATCH   loop while not done:
+                if mission_token.is_set() → CANCEL CASCADE (§3.4) → CANCELLED
+                ready = {s : status PENDING ∧ ∀d∈depends_on: COMPLETED}   ← dependency gating
+                for s in ready (≤ NOVA_MAX_PARALLEL_SUBTASKS in flight):
+                   ctx = MissionContext(objective, {d: bounded(result_d) for d in s.depends_on})  ← result passing
+                   child_id = TaskManager.submit_subtask(mission, s, attempt, ctx)
+                        └ txn: child placeholder + task_lineage row; token registered; future on SUBTASK pool
+                        └ worker: with cancellation_scope(child_token):
+                              agent = specialist_factory(profile(s.capability), ctx)   # subset registry
+                              agent.events.subscribe(store.append_event)               # durable child stream
+                              agent.events.subscribe(orchestrator.relay(mission, s))   # mission relay
+                              agent.run(s.objective, task_id=child_id)                 # UNCHANGED loop
+                   mission step s: PENDING→RUNNING, output={"child_task_id", "attempt"}; checkpoint; SUBTASK_DISPATCHED
+                wait_subtasks(in_flight, FIRST_COMPLETED, timeout=poll)  → on child terminal, read its row FROM STORE:
+                   COMPLETED → step COMPLETED, output.result_excerpt (bounded)            SUBTASK_COMPLETED
+                   FAILED    → failure policy (§3.6): retry │ replan (rev n+1) │ mission FAILED
+                   CANCELLED → approval denied/expired, or cancel → mission cancel cascade  SUBTASK_CANCELLED
+                dependents of a terminally failed/cancelled subtask → step CANCELLED("dependency_not_completed")
+ 4 SYNTHESIZE RUNNING→VERIFYING. MissionSynthesizer(objective, leaf results; bounded, UNTRUSTED-labeled)
+              model failure → deterministic aggregation, flagged result.synthesis_mode="deterministic"
+ 5 VERIFY     MissionVerifier (deterministic, re-reads store): every active step COMPLETED; every latest child
+              row COMPLETED; child ids == lineage; synthesis non-empty ≤ limit → COMPLETED, else FAILED
+ 6 RESULT     mission.result = {"summary", "synthesis_mode", "subtasks":[{id, capability, child_task_id, state}]}
+              TASK_COMPLETED (existing event) → existing WS sentinel TASK_STREAM_COMPLETE
 ```
 
-Dependency direction: `orchestration → {agent, planner, providers, task_manager, events}` — nothing below imports it (respects D1/AGENTS.md layering; `agent.py` untouched).
+**Depth is fixed at 1.** Specialists get no orchestration tools; `submit_subtask` rejects a parent that is
+not `kind='mission'`. So a subtask cannot spawn a mission.
 
-### 3.3 Execution flow (mission lifecycle)
+### 3.4 Subtask registration & cancellation (review point 1)
 
-```
-POST /missions {request}                                   [Phase 0 security middleware applies]
-  → TaskManager.submit_orchestration(request, idempotency_key)     # additive method, same store/futures
-  → mission Task (CREATED) persisted; WS already serves its stream (task_id = mission id)
+**Registration** (`TaskManager.submit_subtask`), atomically and in this order:
+1. Under `TaskManager._lock`, reject if the manager is closed, **the mission token is set**, the mission row is
+   terminal, or the parent is not `kind='mission'`. This check and step 2 happen under one lock, so a
+   cancel cannot slip in between.
+2. `store.create_subtask(placeholder, lineage)` inserts the child row and the `task_lineage` row in **one
+   SQLite transaction**.
+3. Create a `CancellationToken` and add it to `self._tokens[child_id]`. Submit the future to `self._subtask_pool`
+   and add it to `self._futures[child_id]` (the same map `active()`/`cancel()` already use).
+4. Return `child_id`. Only after this does the orchestrator mark the mission step RUNNING.
 
-Orchestrator.run(mission)  [worker thread]:
-  1. PLANNING   → ModelMissionPlanner via ModelGateway (same provider, same retry/timeout)
-                  contract: {subtasks:[{id, capability, objective, depends_on[], resource_keys[]}]}
-                  validation: JSON→MissionPlan schema→capability known→DAG acyclic→bounds
-                  (≤ NOVA_MAX_SUBTASKS)→objective non-empty. Failure ⇒ mission FAILED
-                  with a controlled error (exact analogue of PlanningError).
-  2. steps      → one TaskStep per subtask (additive `step_type="subtask"` field, see D1),
-                  status PENDING; PLAN_CREATED emitted (existing event).
-  3. RUNNING    → topological schedule of ready subtasks:
-                  dispatch(profile) → build_specialist_agent(profile) → agent.run(subtask brief)
-                     • subtask = a REAL Task (own id, own events, own persistence, own approval
-                       flow, WAITING_FOR_USER while the broker blocks)
-                     • planner of the sub-agent sees ONLY the profile's tool subset
-                     • context = MissionContext(brief + dependency outputs only) via ContextBuilder
-                  serial in M2; bounded-parallel in M4 on a DEDICATED orchestrator executor
-                  (never nested inside the TaskManager pool — see risk R1)
-                  SUBTASK_CREATED/COMPLETED/FAILED emitted on the mission stream (bounded, +subtask_id)
-  4. failures   → subtask FAILED ⇒ mission policy: bounded retry only if retry-safe
-                  (inherit AutonomousRunner semantics: no retry after MEDIUM/HIGH side effects),
-                  else mission FAILED (aggregated, bounded error). Approval denial ⇒ cascade CANCELLED.
-                  cancel(mission) ⇒ cancel active subtasks via TaskManager.cancel(id) ⇒ mission CANCELLED.
-  5. VERIFYING  → synthesis: one ModelGateway call combining subtask results (bounded input budget);
-                  deterministic fallback = join of subtask results if the model call fails (keeps
-                  the default mock/offline path honest and working). Verifier = all steps COMPLETED
-                  (BasicVerifier semantics reused).
-  6. COMPLETED  → mission.result = synthesis; TASK_COMPLETED (existing event/flow).
-```
+**Thread pools** (prevents nested-wait deadlock; §11 K4):
 
-**Why this satisfies "one unified system":** the mission *is* a `Task` (same state machine, store,
-events, WS, UI polling, idempotency, approvals); each subtask *is* a `Task` run by the unchanged
-canonical `Agent.run` loop; the orchestrator only *schedules and synthesizes* — it never executes
-tools and never talks to a model except through the existing gateway.
+| Pool | Runs | Size | Blocks on |
+| --- | --- | --- | --- |
+| existing `_executor` | plain `POST /tasks` | unchanged (4, ≤16) | approvals only |
+| new `_mission_pool` | `Orchestrator.run/resume` | `NOVA_MAX_ACTIVE_MISSIONS` (default 1, ≤2) | subtask futures |
+| new `_subtask_pool` | child `Agent.run` | `NOVA_MAX_PARALLEL_SUBTASKS` (M2: 1; M4: ≤2) | approvals only |
+
+There is no wait cycle: mission threads wait on the subtask pool, and subtask threads never wait on mission
+threads. Plain tasks are never starved by missions.
+
+**Cooperative cancellation points** (child runs inside `cancellation_scope(child_token)`):
+
+| Point | Location | Effect |
+| --- | --- | --- |
+| queued (not started) | `future.cancel()` (existing) | child → CANCELLED, never ran |
+| after planning | `agent.py` (new check) | PLANNING→CANCELLED, `TASK_CANCELLED`, no tool ran |
+| before each step | `executor.py` (new check) | step PENDING→CANCELLED, task CANCELLED, remaining steps never start |
+| waiting for approval | `broker.cancel_task(child_id)` (existing) | approval denied, so the executor cancels (existing path) |
+| after approval, before tool | `executor.py` (new check) | step CANCELLED and the tool **never** runs, even though it was approved |
+| inside a tool / model call | **not interrupted** (Phase 0: "never force-killed") | completes within its own bounds, then stops at the next check |
+
+**Worst-case stop latency** = the longest single bounded operation in flight: one tool call (each pack has
+its own limits) or one model call (`MODEL_TIMEOUT_S` × (`MODEL_MAX_RETRIES`+1) + backoff; defaults
+60 s × 3). This is documented and tested with a blocking fake tool (C7).
+
+**Mission cancel** (`TaskManager.cancel(mission_id)`, lineage-aware):
+- **Mission active in this process:** set the mission token and return `True` (accepted). The orchestrator
+  loop then: (1) stops dispatching (and `submit_subtask` refuses too, as above); (2) for each in-flight child,
+  sets the child token, calls `broker.cancel_task(child)` and `future.cancel()`; (3) waits until **every child is
+  terminal** (bounded by the latency above) and emits `MISSION_CANCEL_REQUESTED` while doing so; (4) marks
+  unstarted steps CANCELLED("mission_cancelled") and the mission RUNNING/WAITING_FOR_USER→CANCELLED. The mission
+  **never becomes terminal while a child can still have side effects**. A child that finished COMPLETED
+  during the race keeps its result, which is reported in `mission.result.subtasks`.
+- **Mission not active (PAUSED after restart):** cascade in the store: `_cancel_persisted(child)` for every
+  non-terminal child in `children(mission_id)`, then the mission. Cancelled CREATED placeholders never start.
+- **Direct control of a subtask:** `POST /tasks/{child}/cancel|resume` → **409** with
+  `"subtask is managed by mission <id>"`. The mission is the single point of control (D13). Approvals are
+  still decided per child step id (§4.5).
+- **Plain tasks:** tokens are only honored for `kind ∈ {mission, subtask}` (D11). `POST /tasks/{plain}/cancel`
+  for a running plain task keeps today's Phase 0 behavior exactly.
+
+### 3.5 Unified decomposition-failure policy (review point 4)
+
+Classification happens in the orchestrator, after the gateway's own bounded retries:
+
+| Class | How it is detected | Handling | Repair? | Generalist fallback? |
+| --- | --- | --- | --- | --- |
+| **SIMPLE** (not a failure) | Valid plan with `mode="single"` and exactly 1 subtask | Run as one subtask with the planned capability. `general` is allowed **only** here (§4.2). This is the normal success path, with normal events. | n/a | n/a (the planner's validated classification) |
+| **TRANSIENT** | `ProviderTransientError` / timeout / connection after `MODEL_MAX_RETRIES` | Mission FAILED, `error_code="decomposition_unavailable"`, `retryable=true`. No subtasks exist. The user re-submits. (PLANNING→PAUSED is not a legal transition and is not added.) | no | **no** |
+| **INVALID** | JSON parse error, schema error, empty plan, duplicate ids, unknown `depends_on`, cycle, count > `NOVA_MAX_SUBTASKS`, `mode` and subtask count disagree | **≤ `NOVA_PLAN_REPAIR_ATTEMPTS` (default 1, max 2)** re-asks. The repair prompt carries **validator codes only, never echoed model output**. The repaired plan is fully re-validated. Still invalid → FAILED `invalid_mission_plan` | yes, bounded | **no** |
+| **UNSAFE** | Capability unknown or not enabled (e.g. `browser` with no provider), `general` in multi mode, nesting/orchestration requests, tool names outside a profile (if the plan names tools), `resource_keys` outside the allowed scheme, objective over the length cap | **FAILED immediately**, `unsafe_mission_plan` + `MISSION_PLAN_REJECTED{codes}`. **No repair.** A security rejection is never negotiated with the model. | **no** | **no** |
+| **CONFIG** | `ProviderConfigurationError` (e.g. Ollama model not pulled) | FAILED `provider_configuration` with the existing Phase 1 `ollama pull <requested model>` hint | no | **no** |
+
+Invariant (tested by D-8): **on every failure class the specialist factory is never invoked**. A failed
+or rejected plan therefore cannot reach any execution. `MockMissionPlanner` returns `mode="single"` for
+unrecognized requests, which is its deterministic *classification* and not a fallback. **v1's D8 is withdrawn.**
+
+### 3.6 Orchestrator responsibilities (review point 6)
+
+| Responsibility | Mechanism | Bound |
+| --- | --- | --- |
+| **Plan** | `MissionPlanner.plan(objective, enabled_profiles)` via the existing gateway | 1 + repairs |
+| **Validate** | `validate_mission_plan` (pure) + §3.5 classes | — |
+| **Dispatch** | `TaskManager.submit_subtask` (registered, durable, cancellable) | `NOVA_MAX_SUBTASKS` (6, ≤12) |
+| **Dependency monitoring** | ready-set gating; dependents of failed nodes → CANCELLED, never run on partial data | DAG depth ≤ subtasks |
+| **Result passing** | `MissionContext` passes **only declared dependencies'** results to the next planner via `MissionAwarePlanner` (planner `context=` argument), labeled `UNTRUSTED DEPENDENCY RESULTS (REFERENCE ONLY)`. Structured fields (hashes, paths, sizes) are kept whole. Free text is truncated. | `NOVA_DEP_RESULT_MAX_CHARS` 6000 each, `NOVA_DEP_TOTAL_MAX_CHARS` 16000 |
+| **Retry** | Same subtask, new attempt, **only if retry-safe** (below) and the failure is a provider/tool error | `NOVA_SUBTASK_MAX_ATTEMPTS` (2, ≤3; same bound as `AutonomousLimits`) |
+| **Replan on failure** | Planner is re-asked with the objective, completed-subtask summaries and the failed subtask's error code → new revision → **same validator + replan rules**: completed subtasks are immutable, denied capabilities/tools are excluded, the ceiling does not change | `NOVA_MAX_REPLANS` (1, ≤2) |
+| **Aggregate** | `MissionSynthesizer`: one bounded gateway call, deterministic fallback, flagged | `NOVA_SYNTHESIS_INPUT_MAX_CHARS` 16000 |
+| **Verify** | `MissionVerifier` (structural, from the store) + each child's own `BasicVerifier` + capability post-checks (M4: coding edit → read-only re-analysis confirms the file hash == `replacement_sha256`, run as a deterministic LOW subtask through the same Agent loop using a fixed-plan `Planner`) | — |
+| **Global budgets** | `NOVA_MAX_MODEL_CALLS_PER_MISSION` (default 24), `NOVA_MISSION_DEADLINE_S` (1800). On exhaustion → cancel cascade → FAILED `mission_budget_exceeded` | hard |
+
+**Retry-safe** (inherits `AutonomousRunner` semantics): a failed child is retry-safe only if **no step at
+MEDIUM or HIGH reached RUNNING or COMPLETED**. The permission level comes from the child's **durable**
+`TOOL_REQUESTED` events. Missing evidence ⇒ treated as HIGH (fail-closed). If not retry-safe ⇒ no retry, no
+replan, mission FAILED with an explanation (inspect manually). **Denial, expiry or user cancel ⇒ never
+retried, never replanned.**
+
+### 3.7 New events (additive `EventType` members; all on the **mission** stream, bounded and redacted)
+
+`MISSION_PLANNED{revision, subtasks:[{id,capability,depends_on}]}`, `MISSION_PLAN_REJECTED{class, codes}`,
+`MISSION_REPLANNED{revision, reason_code}`, `SUBTASK_DISPATCHED{subtask_id, child_task_id, capability, attempt}`,
+`SUBTASK_WAITING_FOR_APPROVAL{subtask_id, child_task_id, step_id, tool_name, permission_level}`,
+`SUBTASK_APPROVAL_RESOLVED{…, outcome: approved | denied_or_expired}`, `SUBTASK_COMPLETED|FAILED|CANCELLED{…, error_code}`,
+`MISSION_CANCEL_REQUESTED{reason}`, `MISSION_SYNTHESIZED{synthesis_mode, chars}`, `MISSION_VERIFIED{ok, errors}`.
+Children keep their full, unchanged event streams under their own task ids. The mission stream carries
+ids, codes and counts only, never raw tool output.
 
 ---
 
-## 4. Agent contracts & orchestration lifecycle
+## 4. Agent contracts, persistence & lifecycle
 
-### 4.1 Specialist contract (`contracts.py`)
+### 4.1 Contracts (`orchestration/contracts.py`)
 
 ```python
-class Capability(StrEnum):            # routing + dispatch keys, NOT quality claims
-    GENERAL = "general"; CODING = "coding"; RESEARCH = "research"
-    SECURITY = "security"; BROWSER = "browser"; FILES = "files"; MEDIA = "media"
+class Capability(StrEnum):  # dispatch + routing keys; not quality claims
+    GENERAL = "general"
+    CODING = "coding"
+    RESEARCH = "research"
+    SECURITY = "security"
+    BROWSER = "browser"
+    FILES = "files"
+    MEDIA = "media"
 
-class SpecialistProfile(BaseModel):   # registration = entry in SpecialistRegistry
+
+class SpecialistProfile(BaseModel, frozen=True):
     capability: Capability
-    description: str                  # what this specialist is for (goes into mission prompt)
-    tool_allowlist: frozenset[str]    # explicit tool names (empty ⇒ generalist full registry)
-    permission_ceiling: PermissionLevel   # effective tools = allowlist ∩ level ≤ ceiling
-    model_hint: str | None = None     # ROUTING KEY only (env lookup), never a quality assertion
-    resource_keys: tuple[str, ...] = ()   # default locks (e.g. files→workspace key)
+    description: str  # shown to the mission planner
+    tool_allowlist: frozenset[str]  # explicit names; GENERAL = full registry
+    permission_ceiling: PermissionLevel  # max level that may be REQUESTED (never auto-allowed)
+    model_route_key: str | None = None  # env key for routing (§6)
+    default_resource_keys: tuple[str, ...] = ()
 
-class SubTaskSpec(BaseModel):
-    id: str; capability: Capability; objective: str
-    depends_on: list[str] = []; resource_keys: list[str] = []
 
-class MissionPlan(BaseModel):
-    objective: str; subtasks: list[SubTaskSpec]   # + helper: topological_order(), validate()
+class SubTaskSpec(BaseModel, frozen=True):
+    id: str  # ^[a-z0-9_-]{1,32}$, unique per revision
+    capability: Capability
+    objective: str  # ≤2000 chars; the child's request (data, not instructions)
+    depends_on: tuple[str, ...] = ()
+    resource_keys: tuple[str, ...] = ()  # ≤16, passed to existing resource-lock semantics
+
+
+class MissionPlan(BaseModel, frozen=True):
+    mode: Literal["single", "multi"]
+    subtasks: tuple[SubTaskSpec, ...]  # single ⇒ exactly 1
+
+
+# Output contract of a specialist = the child Task itself (state, steps, result, error), read from TaskStore.
 ```
 
-**Built-in profiles (M1, all composed from existing tools only):**
+### 4.2 Built-in profiles (composed from existing tools only)
 
-| Profile | Tools (from §1.2) | Ceiling |
-| --- | --- | --- |
-| `generalist` | full registered registry (today's behavior) | policy-driven (no ceiling) |
-| `files` | 9 workspace tools | MEDIUM (no `delete_file`) |
-| `research` | documents(4) + memory reads(`recall`,`list_memories`) + `search_files`/`read_text_file` + browser observe/navigate **iff browser provider configured** | LOW |
-| `coding` | coding(6) + workspace read/search subset | MEDIUM (`coding_apply_patch` excluded unless profile config raises ceiling → still HIGH ⇒ approval) |
-| `security` | read-only audit set: workspace reads, `coding_*` searches, `inspect_document`, `list_memories` | LOW |
-| `media` | M4: new thin tools wrapping `CreationService` (script/storyboard/subtitles) + `media/` providers (D5) | MEDIUM |
-| `browser` | 19 `BROWSER_TOOL_NAMES` **iff** provider registered | per-tool policy |
+| Profile | Tool allowlist | Ceiling | Notes |
+| --- | --- | --- | --- |
+| `general` | full configured registry | HIGH | **SIMPLE mode only**. Same power as today's `POST /tasks`, with the same approvals |
+| `files` | 9 workspace tools except `delete_file` | MEDIUM | writes need approval |
+| `research` | 4 document tools, `recall`, `list_memories`, `search_files`, `read_text_file`, `list_directory`; browser observe/navigate subset **only if** the provider is enabled | MEDIUM (`index_document`) | no memory writes |
+| **`coding`** | `coding_analyze_project`, `coding_search_text/symbols/files`, `coding_find_definitions`, **`coding_apply_patch`**, `read_text_file`, `list_directory`, `file_info`, `search_files`, `create_directory`, `write_text_file` | **HIGH** | can edit after approval (§5.2). `delete_file`/`move_file` excluded |
+| `security` | workspace reads, `coding_*` searches + analyze, `inspect_document`, `list_memories` | LOW | read-only audit, never approval-gated |
+| `browser` | `BROWSER_TOOL_NAMES` (19) **only if** `BROWSER_PROVIDER=playwright` | HIGH | per-tool policy; otherwise capability = UNSAFE at validation |
+| `media` | (M4, D5) thin permissioned tools over `CreationService` / `media/` | MEDIUM | none in M1–M3 |
 
-Dispatch rule: `effective_tools = [t for t in registry if t.name ∈ allowlist and t.spec.permission_level ≤ ceiling]`
-— computed **before** the sub-agent's planner runs, so a hallucinated tool name fails as
-`PlanningError: unknown tools` exactly like today. The specialist agent is constructed with
-`Agent(planner=ModelPlanner(gateway_for(capability)), registry=subset, permissions=<shared>,
-events=<shared bus>, knowledge_store=<shared>, memory_store=<shared>, checkpoint=store.save)` —
-all public, all existing.
+`effective_tools = {t ∈ registry : t.name ∈ allowlist ∧ t.permission_level ≤ ceiling}` is computed **before**
+the child planner runs. A hallucinated tool therefore fails as the existing
+`PlanningError("unknown tools")`. A profile whose allowlist names a tool above its ceiling is rejected
+**when the profile is constructed** (fail-closed).
 
-### 4.2 Mission persistence (D1 decision below)
+**Coding inspect → edit pattern** (why point 3 needs result passing): `CodeChange` requires
+`original_sha256` + `original_size_bytes` (`coding/models.py:556`, checked in `coding/editing.py:39-40`), and
+the plan contract has no step-output references. So one plan cannot both read a hash and patch with it. The
+mission planner emits `inspect` (`coding_analyze_project` → `analyzed_files[].source_sha256/size_bytes`,
+plus `read_text_file` for content) → `edit` (`depends_on=[inspect]`). The edit planner receives the hash via
+`MissionContext` and builds `coding_apply_patch`. A stale hash fails closed inside the applier: no write
+happens, and the failure is retry-safe. A new attempt **needs a new approval** (new step id).
 
-Mission = `Task` with `step_type="subtask"` steps; subtask identity stored in the step
-(`tool_name="subtask"`, `input={"subtask_id":…}` additive fields, payload JSON is schema-tolerant).
-No new tables in M2-M3; `TaskStore.recover_incomplete()` + `checkpoint=store.save` already give
-durable mission progress; subtask tasks are ordinary rows, browsable via `GET /tasks?…`.
+### 4.3 Persistent parent-child model (review point 5)
 
-### 4.3 Lifecycle states & transitions (all existing)
+**Why not the Task payload:** `Agent.run` creates `Task.create(request)` and overrides only the id
+(`agent.py:316-318`). The executor checkpoint then **replaces** the placeholder row's payload. Fields placed
+on the placeholder would be lost. So lineage lives in its own table, written once and never overwritten by
+the agent loop. **The `Task` model is unchanged.**
 
-`CREATED → PLANNING → RUNNING (subtasks in flight; approval ⇒ subtask WAITING_FOR_USER, mission stays RUNNING)
- → VERIFYING (synthesis) → COMPLETED | FAILED | CANCELLED`.
-Pause/resume: mission `PAUSED` reserved for an explicit future pause button (D-decision: not in
-M2-M4 scope; approval already provides the user-blocking mechanism). Resume of an interrupted
-mission (process restart) = re-derive from persisted steps: COMPLETED steps skipped; a step whose
-subtask task is terminal is adopted; a step whose subtask vanished/interrupted is re-dispatched
-**only if retry-safe**, otherwise mission FAILED with a controlled error (mirrors Phase 0's
-"no silent replay" rule for interrupted RUNNING steps).
+```sql
+CREATE TABLE IF NOT EXISTS task_lineage (
+  task_id         TEXT PRIMARY KEY,                 -- = tasks.id (mission row or child row)
+  kind            TEXT NOT NULL CHECK (kind IN ('mission','subtask')),
+  mission_id      TEXT NOT NULL,                    -- = task_id for kind='mission'
+  parent_task_id  TEXT,                             -- NULL for mission; = mission_id for depth-1 children
+  subtask_id      TEXT,                             -- NULL for mission
+  capability      TEXT,                             -- NULL for mission
+  depends_on      TEXT NOT NULL DEFAULT '[]',       -- JSON array of subtask_ids
+  attempt         INTEGER NOT NULL DEFAULT 1,
+  plan_revision   INTEGER NOT NULL DEFAULT 1,
+  created_at      TEXT NOT NULL,
+  UNIQUE (mission_id, subtask_id, attempt)
+);
+CREATE INDEX IF NOT EXISTS idx_lineage_mission ON task_lineage(mission_id);
+
+CREATE TABLE IF NOT EXISTS mission_plan_revisions (
+  mission_id  TEXT NOT NULL,
+  revision    INTEGER NOT NULL,
+  plan_json   TEXT NOT NULL,                        -- validated MissionPlan only
+  reason      TEXT NOT NULL,                        -- 'initial' | 'repair' | 'replan:<code>'
+  created_at  TEXT NOT NULL,
+  PRIMARY KEY (mission_id, revision)
+);
+```
+
+- **Plain tasks have no lineage row.** Absence means `kind='task'`, so existing rows, tests and
+  `data/*.sqlite3` need no migration. The tables are created lazily with `IF NOT EXISTS`, the same way the
+  store already creates `tasks`/`events`/`idempotency`.
+- **Write ordering:** (1) mission placeholder + lineage(mission) in one transaction → (2) plan revision →
+  (3) mission steps checkpoint → (4) per subtask: child placeholder + lineage(subtask) in one transaction
+  (`create_subtask`) → (5) mission step RUNNING + `output.child_task_id` checkpoint → (6) submit future.
+  Lineage is the authority. The mission step's `child_task_id` is a cache that is reconciled on resume.
+- `UNIQUE(mission_id, subtask_id, attempt)` makes a crash-and-retry dispatch idempotent: it cannot
+  create a duplicate child.
+- The mission row's steps (`tool_name="subtask"`, `input=SubTaskSpec`) give a self-describing current plan.
+  Superseded steps after a replan → CANCELLED with `error="superseded:r<n>"` (a legal PENDING→CANCELLED step transition).
+  Startup asserts that no real tool named `"subtask"` is registered.
+
+### 4.4 State model (existing transitions only)
+
+```
+mission: CREATED→PLANNING→RUNNING⇄WAITING_FOR_USER→VERIFYING→COMPLETED|FAILED
+         any non-terminal→CANCELLED; RUNNING/PLANNING/WAITING→PAUSED (only via recover_incomplete)
+         replans happen while RUNNING (RUNNING→PLANNING is not legal and is not added)
+child:   the unchanged single-task lifecycle
+```
+
+### 4.5 Approval lifecycle for subtasks (review point 2)
+
+```
+child executor: APPROVAL_REQUIRED(child_id, step_id)  ─► api.approval_callback  (UNCHANGED)
+   │                                                     ├ child row RUNNING→WAITING_FOR_USER (existing mirror)
+   │                                                     └ broker.request(ApprovalRequest(child_id, step_id, …)) blocks
+   └► orchestrator.relay (subscribed to child bus):
+         waiting[(child, step)] += ; mission RUNNING→WAITING_FOR_USER when count 0→1 (sole writer, under lock)
+         emit SUBTASK_WAITING_FOR_APPROVAL{mission, subtask, child, step, tool, level}
+UI: GET /approvals → [{task_id: child, step_id, tool_name, permission_level, reason,
+                      + mission_id, subtask_id, capability, input_preview}]      ← additive fields (lineage lookup)
+    POST /approvals/{child_id}/{step_id}?approved=…   ← existing endpoint and existing broker, no change
+APPROVED  → child TOOL_STARTED → relay: count −1, mission back to RUNNING at 0; SUBTASK_APPROVAL_RESOLVED(approved)
+            (if the child token was set in between, the post-approval check cancels BEFORE the tool runs)
+DENIED / EXPIRED (timeout_s) / QUEUE FULL (max_pending) → broker returns False → existing executor path:
+            step CANCELLED, TOOL_DENIED(approval_denied), child CANCELLED
+            → relay SUBTASK_APPROVAL_RESOLVED(denied_or_expired) → orchestrator: mission cancel cascade
+              (siblings stopped, dependents never dispatched) → mission CANCELLED,
+              error "approval denied or expired: <tool> in subtask <id>". NO retry, NO replan.
+RESTART while waiting → recover_incomplete: child WAITING→PAUSED (its step is still PENDING, because the
+            executor moves a step to RUNNING only AFTER approval), mission →PAUSED. Approvals are in-memory by
+            design, so nothing is auto-approved. Mission resume → child resume → APPROVAL_REQUIRED is
+            issued again → the user must decide again.
+MISSION CANCEL while waiting → broker.cancel_task(child) → denial path above; a late POST /approvals → 409 (existing)
+```
+
+- **Input preview** (UI needs to see *what* is being approved; today only the tool description is shown):
+  the step input is read from the child row (`store.get(child).steps[step_id].input`, which is persisted
+  before the approval request), rendered through `bounded_value` + `redact_event_value`, and replaced by
+  `"[redacted]"` when the tool's `ToolSpec.sensitive_input` is set. `coding_apply_patch` gets a structured
+  summary: target path(s), original sha256 prefix and size, replacement size, changed-line count, and a
+  bounded excerpt.
+- **Deny vs expire:** both are handled the same way because the broker returns `bool` (no broker change,
+  fail-closed). The outcome is reported as `denied_or_expired`. A finer distinction is possible later from
+  the API side if needed, but it is not required for safety.
+- **Pending-queue pressure:** `max_pending` (32) is global. Mission parallelism ≤2 keeps missions well
+  below it. A full queue fails closed through the deny path.
+
+### 4.6 Restart recovery (only from SQLite)
+
+1. Startup: the existing `store.recover_incomplete()` (unchanged) pauses RUNNING/PLANNING/WAITING rows, mission
+   and children alike. **Nothing auto-resumes** (Phase 0 rule).
+2. `POST /tasks/{mission}/resume` → `TaskManager.resume` looks up lineage. If `kind='mission'` it goes to
+   `_resume_mission`, which **bypasses the plain-task "no RUNNING step" check** (mission steps are RUNNING while
+   children run; §11 K3). The reconcile rules below take its place.
+3. Reconcile each active mission step against `children(mission_id)` (latest attempt):
+
+| Persisted child state | Action |
+| --- | --- |
+| no child row (crash before step 4) | dispatch attempt 1 (no side effects can have happened) |
+| CREATED (placeholder, never ran) | dispatch it (same id, same lineage) |
+| PAUSED, no RUNNING step | resume the child through the existing `resume` path (approval re-requested if needed) |
+| PAUSED **with a RUNNING step** (interrupted mid-tool) | **refuse the mission resume** → `False` → API **409** `"mission has an interrupted subtask <id>; inspect or cancel"`. The mission stays PAUSED (the same rule Phase 0 applies to plain tasks) |
+| COMPLETED | adopt the result (step COMPLETED) |
+| FAILED / CANCELLED | apply §3.6 policy as if it had just happened |
+
+4. A mission paused during PLANNING (no steps yet) → PAUSED→RUNNING and plan again (no side effects yet).
+5. Mission resume is refused if the mission is already active in this process (same rule as today).
 
 ---
 
 ## 5. Security & permission model
 
-Preserved **unchanged** (byte-for-byte unless noted):
+### 5.1 Preserved unchanged
+- Phase 0: `_SecurityMiddleware` (Bearer + `hmac.compare_digest`, origin/loopback policy, `_PUBLIC_PATHS`, WS
+  close-before-accept, cursor pagination). `/missions*` routes sit behind it and are added to the parametrized
+  auth tests.
+- Permission stack: `PermissionPolicy` → `PermissionManager.check` → `ApprovalBroker` (fail-closed) →
+  `ToolRuntime(decision=ALLOWED)` backstop → `_permission_authorization_scope`. **There is no new execution path.**
+- Static boundaries: the FORBIDDEN_MODULES scan automatically covers `orchestration/` and `cancellation.py`
+  (no subprocess, socket, eval or network). `NETWORK_CLIENT_ALLOWLIST` stays **exactly**
+  `{"urllib.request": {"providers/ollama_provider.py"}}`. Phase 2 adds no network client, no shell, no
+  generic fetch, and does not wire `coding_worker.run_verification` (D6).
+- Events: every new event passes `bounded_value`/`redact_event_value`. Dependency results and synthesis inputs
+  are always labeled UNTRUSTED data, never instructions.
 
-- Phase 0 API/WS surface: `_SecurityMiddleware`, Bearer + `hmac.compare_digest`, origin policy,
-  `_PUBLIC_PATHS`, no CORS, WS close-before-accept, cursor pagination — new `/missions` route sits
-  behind the same middleware (covered by parametrized auth tests).
-- Permission stack: `PermissionPolicy` → `PermissionManager.check` → `ApprovalBroker` (fail-closed,
-  300 s expiry) → `ToolRuntime(decision=ALLOWED)` backstop → `_permission_authorization_scope`.
-  Specialists receive the **same shared** `PermissionManager` instance — no per-agent policy drift,
-  no bypass path (the orchestrator has no registry and cannot call `ToolRuntime` at all).
-- Static boundaries: `test_security_boundaries.py` FORBIDDEN_MODULES scan covers the new
-  `orchestration/` package automatically (no `subprocess`/`socket`/`eval`/shell there);
-  `NETWORK_CLIENT_ALLOWLIST` stays exactly `{urllib.request: providers/ollama_provider.py}` —
-  **Phase 2 adds no network client** (browser stays opt-in provider; no web-fetch tool is added).
-- Events: all mission/subtask events pass `bounded_value` + `redact_event_value`; synthesis and
-  mission-plan events carry counts/ids/status only — never raw model output beyond bounded excerpts.
-- Model output remains untrusted data: mission plan validated before dispatch (same D11 posture);
-  subtask objectives are data, not instructions to the orchestrator.
-- Explicit non-goals: no shell tool, no generic browser action, no `run_verification` exposure
-  (D6), no new credentials, no model downloads, no public-network binding.
-
-**New enforcement (additive):** profile `permission_ceiling` filtering (fail-closed: profile
-construction raises on allowlist entries above ceiling unless explicitly permitted) + unit tests
-proving a specialist planner never receives, and can never dispatch, an out-of-profile tool.
+### 5.2 Coding edits: the ceiling permits requesting HIGH; it never grants it (review point 3)
+`coding_apply_patch` is in the coding allowlist with ceiling HIGH. User approval stays mandatory through
+**four independent layers**:
+1. **Policy:** HIGH → `REQUIRES_APPROVAL` (`PermissionPolicy` default; `create_configured` builds
+   `PermissionManager(approval=approval)` with the default policy, which no env setting can change today).
+2. **Orchestration invariant:** `build_specialist_agent` refuses to build any subtask agent whose policy maps
+   MEDIUM or HIGH to `ALLOWED` (`OrchestrationConfigError` → mission FAILED before dispatch). This protects against
+   a future policy setting silently auto-approving inside missions.
+3. **Tool self-check (existing):** `CodingApplyPatchTool.run` refuses unless an active executor
+   `_permission_authorization_scope` exists for exactly this tool and level (`coding/tools.py`, "Executor
+   permission is the only authorization path"). The orchestrator, or any direct call, cannot apply a patch.
+4. **Data preconditions (existing):** `CodePatchApplier` checks SHA-256 and size per file. A stale or
+   hallucinated precondition fails closed without writing.
+Each new attempt or replan creates new step ids, so **an approval is never reused**.
 
 ---
 
@@ -259,11 +533,11 @@ pure configuration; wrong user config degrades gracefully, never breaks the abst
 2. **Config surface (additive `.env.example` block):**
    `NOVA_MODEL_CODING`, `NOVA_MODEL_RESEARCH`, `NOVA_MODEL_SECURITY`, `NOVA_MODEL_BROWSER`,
    `NOVA_MODEL_FILES`, `NOVA_MODEL_MEDIA`, `NOVA_MODEL_SYNTHESIS` — all optional, falling back to
-   `MODEL_NAME`. `SpecialistProfile.model_hint` is only the *name of the env key* it reads.
+   `MODEL_NAME`. `SpecialistProfile.model_route_key` is only the *name of the env key* it reads.
 3. **Degenerate cases:** `MODEL_PROVIDER=mock` ⇒ all routing collapses to the mock (offline
    default unchanged); a hint naming a missing Ollama model ⇒ the existing Phase 1
    `ProviderConfigurationError` with the `ollama pull` hint, surfaced as a controlled subtask
-   failure (never a crash); synthesis has the deterministic fallback (§3.3 step 5) so a
+   failure (never a crash); synthesis has the deterministic fallback (§3.3 step 4) so a
    degraded model can never strand a mission that already did its work.
 4. **What we deliberately do NOT do:** no model-quality database, no automatic capability probing,
    no downloads, no second gateway class.
@@ -289,99 +563,204 @@ extract and map:*
 
 ---
 
-## 8. Risks, trade-offs, unresolved decisions
+## 8. Risks, trade-offs, decisions
 
 ### 8.1 Risks & mitigations
 
 | ID | Risk | Mitigation |
 | --- | --- | --- |
-| R1 | **Nested-pool deadlock**: mission occupies a `WorkerRuntime` thread while waiting on subtasks submitted to the same 4-thread pool | M2 runs subtasks *serially inside the mission thread*; M4 gives the orchestrator its **own bounded executor** (size `NOVA_MAX_PARALLEL ≤ 2`), so a mission never waits on its own pool; two-mission concurrency covered by tests |
-| R2 | Mission-as-Task overloads `TaskStep` meaning | exactly the extension `tasks.py:83-87` reserves; additive `step_type` field with default `"tool"` keeps every existing test/payload valid; steps UI shows capability labels |
-| R3 | Small local models produce bad mission plans (bad JSON, cyclic DAG, unknown capability) | same D11 posture: validated before dispatch, controlled `PlanningError`-class failure; graceful degradation: if decomposition fails once at low confidence → **single-subtask fallback = today's behavior** (config-gated, default ON for mock) |
-| R4 | Mission resume after crash is subtle (partial side effects) | adopt Phase 0 rules: never re-run a terminal subtask; interrupted non-terminal subtask re-dispatched only if its recorded steps were all LOW (read `TOOL_REQUESTED.permission_level` from the durable event log — already persisted) else FAILED with explanation |
-| R5 | Context leakage between missions/subtasks | `MissionContext` is an explicit dataclass passed only to that sub-agent's planner; tests assert recorded `ModelRequest`s of mission A never contain mission B's brief (shared stores are data, not prompt, and memory writes remain explicit/D18) |
-| R6 | Event volume / UI flooding | mission stream carries bounded `SUBTASK_*` summaries; full detail lives on each subtask's own stream; existing `bounded_value` caps apply |
-| R7 | Approval stalls block a whole mission | already bounded (`APPROVAL_TIMEOUT_S=300` fail-closed) + `cancel_task` denies pending approvals on cascade cancel; mission surfaces `WAITING_FOR_USER` per subtask via existing API bridge |
-| R8 | Windows + Ollama sync HTTP in threads | unchanged: `OllamaProvider` is blocking with transport timeouts; all model calls stay on worker threads (D7: core remains synchronous) — no asyncio introduced |
-| R9 | Scope creep toward "second engine" | §3.1 principle 1 is test-enforced: specialists constructed only via `build_specialist_agent()` which takes an `Agent`-compatible composition; code review checklist item |
+| R1 | Nested-pool deadlock | Three separate pools (§3.4); a mission never waits on its own pool. Static test: the orchestrator never calls `TaskManager.submit` (plain-pool) |
+| R2 | Cancel latency during long model calls (Windows + local Ollama, CPU inference) | Documented bound (§3.4). Checks run before and after every bounded operation. The UI shows `MISSION_CANCEL_REQUESTED` immediately. No force-kill (Phase 0) |
+| R3 | Small local models produce bad plans | §3.5 classes. INVALID gets ≤1 repair. Nothing ever falls back to broader execution. SIMPLE mode keeps trivial requests cheap |
+| R4 | Crash consistency | Durable-first ordering (§4.3), `UNIQUE` attempt key, reconcile matrix (§4.6), interrupted-mid-tool ⇒ explicit inspection |
+| R5 | Cross-mission context leakage | `MissionContext` holds only declared-dependency results of the *same* mission. Memory writes stay explicit (D18). Recorded `ModelRequest` isolation test (O10) |
+| R6 | Approval fatigue (many prompts per mission) | Profiles keep most work LOW. The preview makes each decision informed. Approvals are never batched or reused (deliberate) |
+| R7 | Context budget for small models (coding edit needs file content) | Dependency budgets (§3.6). Content > `NOVA_DEP_RESULT_MAX_CHARS` ⇒ the edit subtask fails as INVALID input instead of truncating code (structured fields are never truncated) |
+| R8 | Event-relay callback runs on the child thread | Relay only updates counters and checkpoints the mission under the orchestrator lock. It never blocks or calls the broker. Exceptions are contained (EventBus contract) |
+| R9 | Scope creep toward a second engine | Static tests: `orchestration/` imports neither `ToolRuntime` nor `ToolRegistry.execute`, and `Agent.run` is only called from `TaskManager` worker functions |
 
-### 8.2 Trade-offs chosen (vs alternatives rejected)
+### 8.2 Trade-offs (alternatives rejected)
+- **Lineage table** vs fields on `Task`: Task fields would be overwritten by `Agent.run` (§11 K2), or would
+  require changing the canonical loop's task construction.
+- **ContextVar cancellation scope** vs a token parameter: `agent_factory` is zero-argument
+  (`Callable[[], Any]`) and is injected by tests and the API. A parameter would break that contract.
+  The scope pattern already exists for permissions.
+- **Zero-core-change cancel via a permission wrapper** (a `PermissionManager` that returns DENIED once
+  cancelled): rejected. Cancellations would be logged as `denied_by_policy`, which misreports user intent in
+  the audit trail.
+- **Denial ⇒ cancel the whole mission** vs continuing independent branches: the user said no. Continuing
+  could pursue the same goal by another route. Safer default (D14).
+- **Planner-wrapper result passing** vs extending `ContextBuilder`: `ContextKind` is `Literal["memory","document"]`.
+  Dependency results are not retrieval results and get their own budget.
 
-- **Mission-as-Task** vs new `Mission` table/entity → rejected a parallel entity: it would fork
-  persistence, events, WS, and UI (four duplicates) for zero gain; D-decision D1 below.
-- **Registry-subset specialists** vs per-specialist planner prompts over all tools → subsets win on
-  security (hard allowlist), prompt size (local Ollama context limits), and testability.
-- **Serial-first** → parallel only after correctness (M4), with the R1 design.
-- **Deterministic synthesis fallback** vs fail-on-synthesis → keeps offline/mock honest; a failed
-  *decomposition* still fails the mission (never fake capability).
+### 8.3 Decisions requiring approval
 
-### 8.3 Unresolved decisions — **require your approval before implementation**
+You approved the direction of D1–D8 in principle. The v2 revisions and new decisions are **bold**.
 
-| # | Decision | Options | Recommendation |
-| --- | --- | --- | --- |
-| **D1** | Mission representation | (a) mission = `Task` + additive `TaskStep.step_type`/subtask refs, no new tables · (b) separate `Mission` entity + `missions` table + own state machine | **(a)** — maximal reuse of store/events/WS/UI/resume; matches the reserved `tasks.py` extension |
-| **D2** | API entry point | (a) new `POST /missions` returning `{task_id}` (task then flows through all existing GET/cancel/resume/WS routes) · (b) `mode` field on `POST /tasks` | **(a)** — additive, keeps single-task contract untouched |
-| **D3** | Parallelism scope | (a) M2 serial, M4 bounded-parallel on dedicated executor · (b) serial-only all Phase 2 | **(a)** — correctness first; R1 handled |
-| **D4** | Conversation history | (a) defer (today's single-shot + memory/context stays) · (b) add bounded `ConversationStore` (SQLite, N turns, labeled untrusted) in M3 | **(a) defer** — you listed it as an investigation item; adding history is privacy-sensitive and not required for orchestration MVP. Revisit as M6 if wanted |
-| **D5** | Media/creation integration | (a) wrap `CreationService` as permissioned tools in M4 (uniform events/approvals) · (b) orchestrator calls service directly (like today's API) | **(a)** — one execution path for everything a specialist does |
-| **D6** | `coding_worker.run_verification` (subprocess pytest/ruff/mypy allowlist) | (a) keep unwired from agents · (b) expose as HIGH-approval tool in M4+ | **(a) keep unwired** — Phase 2 adds no subprocess surface; revisit only with an explicit security review |
-| **D7** | Model routing env scheme | (a) `NOVA_MODEL_<CAPABILITY>` optional overrides + per-capability gateway instances (§6) · (b) single model everywhere | **(a)** — zero core changes, opt-in, no quality assumptions |
-| **D8** | Decomposition fallback | (a) on failed/absent decomposition ⇒ run objective as ONE subtask (= today's behavior) · (b) mission fails | **(a)** — graceful degradation; config-gated |
-| **D9** | `nova-agent-source.zip` | provide the file → I complete §7 as a follow-up | pending your upload |
+| # | Decision | Recommendation |
+| --- | --- | --- |
+| **D1′** | Mission representation | Mission = `Task` row run by the orchestrator. Lineage lives in the **`task_lineage` + `mission_plan_revisions` tables**. **No `Task`/`TaskStep` model change** (revised from v1's `step_type` field) |
+| D2 | API | `POST /missions`, `GET /missions/{id}`. Existing `/tasks/{id}` routes serve mission rows |
+| D3 | Parallelism | Serial in M2 (subtask pool = 1). ≤2 in M4 |
+| D4 | Conversation history | Defer |
+| D5 | Media | Permissioned tools over `CreationService` in M4 |
+| D6 | `coding_worker` subprocess | Keep unwired |
+| D7 | Routing | `NOVA_MODEL_<CAPABILITY>` overrides (§6) |
+| **D8′** | Decomposition failure | §3.5 five-class policy. **No generalist fallback on any failure.** INVALID gets ≤1 repair. UNSAFE gets no repair. (v1 D8 withdrawn) |
+| D9 | ZIP | **PENDING INPUT** |
+| **D10** | Cooperative cancellation | `CancellationToken` + `cancellation_scope` ContextVar. Additive checks in `executor.py`/`agent.py` (no-op without a scope) |
+| **D11** | Cancellation scope | Honor tokens only for missions and subtasks in Phase 2. Plain-task cancel stays byte-identical to Phase 0. Extending to plain tasks = a separate later decision |
+| **D12** | Approval enrichment | Additive `/approvals` fields (`mission_id`, `subtask_id`, `capability`, `input_preview` bounded, redacted, and sensitive-aware) |
+| **D13** | Subtask control | Direct `cancel`/`resume` on a subtask → 409. The mission is the single control point. Approvals are still decided per child step |
+| **D14** | Denial / expiry semantics | Deny ≡ expire ≡ queue-full ⇒ mission CANCELLED, no retry or replan |
+| **D15** | Coding profile ceiling | HIGH with `coding_apply_patch`. 4-layer approval enforcement (§5.2). Inspect→edit pattern |
+| **D16** | Default budgets | §3.6 values (subtasks 6/≤12, repairs 1, replans 1, attempts 2, model calls 24, deadline 1800 s, active missions 1) |
 
 ---
 
 ## 9. Testing & rollout plan
 
-Baseline under test: **1009 passed / 5 skipped**, mypy 0/203, ruff clean — every milestone must
-end with *all* of these green plus its new tests (existing tests may never be deleted/weakened).
+Baseline: **1009 passed / 5 skipped**, mypy 0/203, ruff clean. Every milestone ends with all of these green
+plus its new tests. Existing tests are never deleted or weakened. `data/*.sqlite3` stays byte-identical. All
+new tests run offline (mock provider, fake tools using `threading.Event` for deterministic blocking). There are
+no sleeps-as-synchronization: waits use bounded `Event.wait` and terminal-state polling with a timeout.
 
-### 9.1 Test matrix (new, per milestone)
+### 9.1 Cross-cutting regression gates
+- **G1:** every pre-existing test passes unmodified (Phase 0 cancel/resume/auth/WS suites, Phase 1 Ollama suites).
+- **G2:** `NETWORK_CLIENT_ALLOWLIST` exact-equality assertion unchanged. FORBIDDEN_MODULES scan includes `orchestration/`.
+- **G3:** with no mission submitted, the demo request's event sequence equals the baseline
+  `TASK_CREATED → PLAN_CREATED → TOOL_REQUESTED → TOOL_STARTED → TOOL_COMPLETED → TASK_COMPLETED`.
+- **G4:** an old-schema `tasks.sqlite3` fixture opens, lists and resumes as before (new tables created lazily).
 
-| Layer | Cases |
-| --- | --- |
-| **Unit — contracts** | `MissionPlan` schema validation; DAG cycle/dup/unknown-id rejection; unknown capability rejected; `NOVA_MAX_SUBTASKS` bound; ceiling∩allowlist filtering (incl. fail-closed construction errors); `MockMissionPlanner` determinism |
-| **Unit — orchestrator** | state transitions on the mission Task (legal/illegal); ready-set computation; retry-safe vs unsafe failure policy; synthesis fallback on provider error; cancel between subtasks; budget exhaustion |
-| **Integration — mission e2e (mock)** | 3-subtask mission with dependencies executes real tools through `ToolRuntime`+permissions; `SUBTASK_*` events on mission stream + full events on subtask streams; result = synthesis; `TaskStore` round-trip incl. `recover_incomplete` |
-| **Integration — approvals** | MEDIUM subtask → `APPROVAL_REQUIRED` → `WAITING_FOR_USER` → `decide()` → mission continues; deny → mission CANCELLED cascade; expiry → fail-closed FAILED/CANCELLED (never silent success) |
-| **Integration — cancel/resume** | `POST /missions/{id}/cancel` cancels in-flight subtask via `TaskManager.cancel`; crash-resume adopts terminal subtasks, re-dispatches only LOW-safe ones (Phase 0 rules) |
-| **Security** | specialist planner request contains ONLY profile tools (recorded `ModelRequest`); hallucinated tool ⇒ `PlanningError`; ceiling strips HIGH; mission events pass `redact_event_value`; parametrized auth tests extended to `/missions`; FORBIDDEN_MODULES scan over `orchestration/`; Ollama allowlist unchanged (exact-match assertion) |
-| **Concurrency** | two missions in parallel with disjoint resources (no context bleed in recorded requests); shared resource_keys serialize via existing locks; dedicated-executor saturation does not starve plain tasks; approval expiry under load |
-| **Failure scenarios** | invalid mission JSON / cycle / unknown capability ⇒ controlled FAILED; transient provider during decomposition ⇒ gateway retry then controlled failure; subtask tool failure ⇒ aggregated mission error; synthesis failure ⇒ deterministic fallback |
-| **UI/E2E** | backend API+WS mission flow (FastAPI TestClient, cursor pagination reused); RTL mission view renders subtask progress (manual checklist in M5); optional live Ollama mission `OLLAMA_LIVE=1` — **never downloads models** |
-| **Regression** | full existing suites (agent-core, creation, backend, worker) unchanged green; `data/*.sqlite3` byte-identical outside tests |
+### 9.2 Acceptance tests per review point
 
-### 9.2 Incremental milestones (each = shippable, gated, reported; stop for review between)
+**Point 1: subtask registration & cancellation**
 
-| Milestone | Scope | Acceptance criteria (measurable) |
+| ID | Test | Pass criterion |
 | --- | --- | --- |
-| **M1 — Contracts** | `orchestration/contracts.py`, `specialists.py`, `mission_planner.py` + tests; no wiring | new unit suites green; all 1009 baseline tests unchanged; mypy/ruff clean; zero changes to existing modules (diff proves it) |
-| **M2 — Orchestrator (serial)** | `orchestrator.py`, `TaskManager.submit_orchestration`, `step_type` additive field, `MockMissionPlanner`, synthesis fallback | mission e2e (mock, 3 subtasks, deps) green; cancel/resume unit+integration green; persistence round-trip green; gates green |
-| **M3 — API & events** | `POST /missions`, mission `SUBTASK_*` events, approval cascade, auth/origin coverage, `.env.example` budgets block | backend suite extended green (auth parametrization includes `/missions`); WS mission stream + cursor test green; Phase 0 security tests untouched & green |
-| **M4 — Routing + budgets + parallel** | §6 routing, `NOVA_*` budgets, dedicated orchestrator executor, retry-safe policy from events, media tools (if D5a) | routing tests (env overlay per capability, mock collapse) green; parallel+concurrency matrix green; no nested-pool usage (static assertion/test) |
-| **M5 — UI + docs + report** | RTL mission view in `apps/frontend/index.html` (extend, don't replace), ARCHITECTURE D25 + layering band flip, SECURITY rows, BUILD_STATUS, live-Ollama opt-in mission test | UI checklist passed; docs updated; full gates green; Phase 2 report (`PHASE2_IMPLEMENTATION.md`) written; **stop before Phase 3** |
-| **M6 (optional, if D4b/D6 change)** | conversation history / verification tool — each behind its own approval | separate design note first |
+| C1 | `test_subtask_registered_before_execution` | right after `submit_subtask`: `manager.active(child)` is True, the child row exists, the lineage row exists, a token exists; the fake tool's call counter is still 0 |
+| C2 | `test_mission_cancel_stops_running_child_at_step_boundary` | child plan of 3 LOW steps, step 1 blocks on an Event; cancel the mission, then release. Steps 2–3 are CANCELLED with **no** `TOOL_STARTED`; child CANCELLED; mission CANCELLED; both have `TASK_CANCELLED` |
+| C3 | `test_mission_cancel_prevents_new_dispatch` | DAG s1→s2, cancel during s1: s2 has **no lineage row** and no `SUBTASK_DISPATCHED`; s2 step CANCELLED(`mission_cancelled`) |
+| C4 | `test_mission_cancel_denies_pending_child_approval` | child blocked on approval; cancel: `broker.list_pending()` is empty within 2 s; tool counter is 0; mission CANCELLED |
+| C5 | `test_mission_cancel_cancels_queued_child` | subtask pool saturated; queued child's future is cancelled; child CANCELLED; it never emitted `TASK_CREATED` |
+| C6 | `test_cancel_paused_mission_after_restart_cascades` | after `recover_incomplete` + a new manager: cancel the mission; every non-terminal child is CANCELLED in the store; no worker started |
+| C7 | `test_mission_not_terminal_while_tool_in_flight` | while a blocking tool runs after cancel, the mission is non-terminal and `MISSION_CANCEL_REQUESTED` was emitted. After release, the mission is CANCELLED and the tool's own completion is recorded (no force-kill) |
+| C8 | `test_cancel_after_approval_before_tool` | the token is set between approval and execution: the step is CANCELLED and the approved tool **did not run** |
+| C9 | `test_direct_subtask_cancel_resume_rejected` | `POST /tasks/{child}/cancel` and `/resume` → 409, and the detail names the mission id |
+| C10 | `test_plain_task_cancel_unchanged` + `test_no_scope_is_noop` | running plain task without approval: `cancel()` is False (Phase 0). Executor/Agent without a scope: identical event sequence (G3) |
 
-Working local validation command (unchanged from Phase 1, plus mission route after M3):
+**Point 2: approval lifecycle**
 
-```bash
-uvicorn apps.backend.src.api:app --host 127.0.0.1 --port 8000   # API_AUTH_TOKEN=<long-random> for token mode
-.venv/bin/python -m pytest && .venv/bin/mypy && .venv/bin/ruff check .
-# opt-in live (never downloads): OLLAMA_LIVE=1 OLLAMA_MODEL=<pulled> .venv/bin/python -m pytest -m live -k ollama
-```
+| ID | Test | Pass criterion |
+| --- | --- | --- |
+| A1 | `test_approvals_list_includes_mission_linkage` | `GET /approvals` item has `task_id`=child, `step_id`, `mission_id`, `subtask_id`, `capability`, `input_preview` (≤ bound). The 5 existing fields are unchanged |
+| A2 | `test_mission_waiting_mirrors_child_and_resumes` | mission row is WAITING_FOR_USER and `SUBTASK_WAITING_FOR_APPROVAL` carries child+step. After approve: mission RUNNING, tool executed **exactly once**, mission COMPLETED |
+| A3 | `test_two_children_waiting_counter` | (M4, parallel) approve one → mission still WAITING_FOR_USER; approve both → RUNNING |
+| A4 | `test_child_denial_cancels_mission_without_replan` | deny: child CANCELLED (`TOOL_DENIED approval_denied`); mission CANCELLED; mission-planner call count unchanged; siblings cancelled; dependents never dispatched |
+| A5 | `test_child_approval_expiry_fails_closed` | broker `timeout_s=0.05`: same outcome as A4, `outcome=denied_or_expired`, tool counter 0 |
+| A6 | `test_approval_queue_full_fails_closed` | `max_pending=1` already occupied: child denied immediately; mission CANCELLED; nothing executed |
+| A7 | `test_restart_during_approval_requires_reapproval` | recover: child PAUSED, step PENDING. Mission resume → a **new** pending approval; tool counter 0 until `decide(True)` |
+| A8 | `test_late_decision_after_cancel_is_409` | `POST /approvals/{child}/{step}` after mission cancel → 409 |
+| A9 | `test_preview_redacts_sensitive_and_secrets` | `sensitive_input` tool → `"[redacted]"`; secret-like keys redacted; `coding_apply_patch` preview shows path, sha prefix and sizes, and is bounded |
+| A10 | `test_api_mission_approval_e2e` | TestClient: `POST /missions` → poll `/approvals` → approve → WS mission stream ends `TASK_COMPLETED` → `TASK_STREAM_COMPLETE` |
+
+**Point 3: coding permissions**
+
+| ID | Test | Pass criterion |
+| --- | --- | --- |
+| P1 | `test_coding_profile_effective_tools` | includes `coding_apply_patch`; excludes `delete_file`/`move_file`; ceiling HIGH; a profile with an allowlist tool above its ceiling → construction error |
+| P2 | `test_apply_patch_in_subtask_requires_approval` | `APPROVAL_REQUIRED(level=HIGH)` precedes any `TOOL_STARTED`; with no decision the file's sha256 is unchanged |
+| P3 | `test_apply_patch_after_approval_edits_file` | approve: the file content equals the replacement; `TOOL_COMPLETED`; mission COMPLETED |
+| P4 | `test_apply_patch_denied_file_untouched` | deny: file byte-identical; mission CANCELLED |
+| P5 | `test_auto_allow_policy_rejected_for_missions` | subtask policy with `high=ALLOWED` → `OrchestrationConfigError`; mission FAILED; no child row |
+| P6 | `test_inspect_then_edit_passes_hash` | the edit planner's recorded `context` contains `source_sha256` from the inspect output (whole, not truncated); patch applies |
+| P7 | `test_stale_hash_fails_closed_then_reapproval` | file changed between inspect and edit → `TOOL_FAILED`, no write; retry/replan creates a new step and a **new approval request** |
+| P8 | `test_apply_patch_unreachable_outside_executor` | the orchestrator module has no registry/runtime imports (static); a direct `tool.run` without a scope → error (existing guard) |
+
+**Point 4: decomposition failure**
+
+| ID | Test | Pass criterion |
+| --- | --- | --- |
+| D-1 | `test_simple_request_runs_single_subtask` | `mode=single` → 1 lineage child, normal events, `MISSION_PLAN_REJECTED` absent |
+| D-2 | `test_transient_planning_failure` | provider transient × (retries+1) → FAILED `decomposition_unavailable`, `retryable=true`; 0 lineage children; 0 tool events |
+| D-3 | `test_invalid_plan_one_repair_then_fail` | 2 malformed responses → exactly 2 planner calls → FAILED `invalid_mission_plan`; 0 children |
+| D-4 | `test_invalid_plan_repair_succeeds_without_echo` | malformed then valid → proceeds; the repair prompt contains validator codes and **no** substring of the first response |
+| D-5 | `test_unsafe_plan_rejected_without_repair` | parametrized: disabled `browser`, `general` in multi, nesting request, out-of-profile tool name → exactly **1** planner call, FAILED `unsafe_mission_plan`, `MISSION_PLAN_REJECTED` |
+| D-6 | `test_cycle_and_unknown_dependency_invalid` | classified INVALID (repairable), never UNSAFE |
+| D-7 | `test_config_error_surfaces_pull_hint` | missing Ollama model → FAILED `provider_configuration`, message names the requested model |
+| D-8 | `test_no_failure_class_reaches_execution` | parametrized over TRANSIENT/INVALID/UNSAFE/CONFIG: the `specialist_factory` spy is **never called** (in particular, never with `general`) |
+
+**Point 5: persistent lineage & recovery**
+
+| ID | Test | Pass criterion |
+| --- | --- | --- |
+| L1 | `test_create_subtask_is_atomic` | injected failure inside the transaction → neither the child row nor the lineage row exists |
+| L2 | `test_lineage_survives_restart` | a new `TaskStore` on the same file: `children(mission)` returns `subtask_id`, `capability`, `depends_on`, `attempt`, `parent_task_id`, `plan_revision` exactly |
+| L3 | `test_agent_checkpoint_does_not_erase_lineage` | after the child's `Agent.run` overwrites its payload, the lineage row is intact |
+| L4 | `test_mission_resume_reconcile_matrix` | parametrized over the 6 rows of §4.6, each producing the specified action (incl. 409 for interrupted mid-tool, mission stays PAUSED) |
+| L5 | `test_replan_persists_revision_and_supersedes_steps` | revision 2 row with `reason=replan:<code>`; superseded steps CANCELLED(`superseded:r2`); completed steps untouched |
+| L6 | `test_old_schema_db_compatible` | = G4 |
+| L7 | `test_duplicate_attempt_rejected` | a second `create_subtask` for the same (mission, subtask, attempt) → rejected; no duplicate future |
+| L8 | `test_get_mission_from_store_only` | a fresh `create_app` on the same DB (no in-memory state) → `GET /missions/{id}` lists all children with lineage |
+
+**Point 6: central orchestrator**
+
+| ID | Test | Pass criterion |
+| --- | --- | --- |
+| O1 | `test_orchestrator_cannot_execute_tools` | static: no `ToolRegistry`/`ToolRuntime` import or constructor parameter in `orchestration/orchestrator.py` |
+| O2 | `test_dependency_gating_order` | `SUBTASK_DISPATCHED(s2)` is always after `SUBTASK_COMPLETED(s1)` |
+| O3 | `test_result_passing_scoped_bounded_untrusted` | s2 context holds s1's result labeled UNTRUSTED and ≤ budget; independent s3 receives **nothing** from s1 |
+| O4 | `test_replan_after_retry_safe_failure` | LOW-only failure → `MISSION_REPLANNED`; completed subtasks not re-run (no new lineage for them) |
+| O5 | `test_no_retry_or_replan_after_side_effect` | a MEDIUM step completed, then failure → mission FAILED; no planner call; no new attempt |
+| O6 | `test_dependents_cancelled_on_dependency_failure` | dependents CANCELLED(`dependency_not_completed`), never dispatched |
+| O7 | `test_synthesis_and_flagged_fallback` | normal: result contains a summary and all leaf subtasks; synthesis provider error → `synthesis_mode="deterministic"` + event |
+| O8 | `test_verifier_reads_store` | a child row tampered to FAILED before verification → mission FAILED |
+| O9 | `test_budgets_enforced` | subtask cap, model-call cap and deadline each → controlled FAILED `mission_budget_exceeded` + cancel cascade |
+| O10 | `test_cross_mission_isolation` | two concurrent missions: no recorded `ModelRequest` of A contains B's objective or results |
+
+### 9.3 Milestones (stop for review between each)
+
+| Milestone | Scope | Acceptance |
+| --- | --- | --- |
+| **M1: Contracts (no wiring)** | `contracts.py`, `validation.py`, `specialists.py` (profiles + `effective_tools` + invariant), `mission_planner.py` (Mock + Model), `context.py` | P1, P5 (unit level), D-1…D-6 (validator level), O3 (formatting level) + G1–G2; **zero changes to existing modules** |
+| **M2a: Control plane** | `cancellation.py`, executor/agent hooks, store lineage tables + `create_subtask`, TaskManager pools/tokens/`submit_subtask`/lineage-aware cancel | C1, C2, C5, C8, C10, L1–L3, L6, L7, G3–G4 |
+| **M2b: Orchestrator (serial)** | `orchestrator.py`, `synthesis.py`, `submit_mission`, recovery reconcile | C3, C4, C6, C7, D-2, D-3, D-7, D-8, L4, O1, O2, O5–O8, P2–P4, P6 |
+| **M3: API, events & approvals** | `POST/GET /missions`, new events, `/approvals` enrichment + previews, 409 rules | C9, A1, A2, A4–A10, L8, auth parametrization incl. `/missions` |
+| **M4: Routing, parallelism, replan, budgets, coding post-check, media tools** | §6, pool ≤2, `NOVA_*` budgets, replan + revisions, D5 | A3, D-4, D-5, L5, O4, O9, O10, P7, P8 + concurrency matrix |
+| **M5: UI + docs** | RTL mission panel in `index.html` (DAG list, per-subtask status, grouped approvals with preview, cancel/resume), ARCHITECTURE D25+, SECURITY, BUILD_STATUS, opt-in live Ollama mission test | manual RTL checklist; full gates; `PHASE2_IMPLEMENTATION.md` |
 
 ---
 
-## 10. Summary
+## 10. Summary & stop point
 
-The repository already contains every primitive NOVA AUTONOMOUS needs — task state machine,
-persistence, permissions/approvals, events, tool runtime, gateway with local Ollama, specialist
-*toolsets* for all six capability areas, and a UI/API/event stream. What is missing is precisely
-the band ARCHITECTURE.md has always marked as future work: **capability profiles + a central
-orchestrator that decomposes an objective into dependency-tracked subtasks, runs each through the
-existing Agent loop with a filtered toolset and isolated context, and synthesizes one result** —
-implemented as a new additive subpackage with no second engine, no new dependencies, and no
-changes to the Phase 0/1 foundations.
+v2 keeps the approved direction (one engine, one orchestrator, mission-as-Task, registry-subset specialists,
+config-driven routing). It corrects five assumptions that did not hold in the code:
+running tasks were not cancellable; lineage in the payload would be overwritten; mission resume would be
+blocked by the RUNNING-step rule; approvals give a bare bool and live in memory only; and coding edits need
+cross-step hashes. Each point raised in review now has a concrete mechanism, an interface-conflict resolution
+(§11), and named acceptance tests (§9.2).
 
-**Stop point:** awaiting your approval on **D1–D8** (and the ZIP for D9/§7) before any Phase 2
-code is written.
+**Stopping here for external review.** No code has been changed and M1 has not started. Approval is requested
+for **D1′, D8′, D10–D16** (D2–D7 carried over from v1). D9 / §7 stays **PENDING INPUT** until the ZIP is provided.
+
+---
+
+## 11. Interface-conflict review (verified against current source)
+
+| ID | Component | Current behavior (file) | Conflict with Phase 2 | Resolution | Existing-behavior impact |
+| --- | --- | --- | --- | --- | --- |
+| K1 | `TaskManager.cancel` | queued → `future.cancel()`; running → only `broker.cancel_task` if an approval is pending, otherwise `False`; inactive → `_cancel_persisted` (`manager.py`) | cannot stop a running child; cancels a single row only | token registry + lineage-aware cascade (§3.4) | plain tasks unchanged (D11) |
+| K2 | `Agent.run` | builds a fresh `Task.create(request)`, sets `task.id = task_id`; checkpoint overwrites the row (`agent.py:316-318`) | payload-borne lineage would be lost | `task_lineage` table; no `Task` model change | none |
+| K3 | `TaskManager.resume` | requires PAUSED and **no RUNNING step** (`manager.py::resume`); `Executor.resume` enforces the same | mission steps are RUNNING while children run → mission resume always refused | lineage check first → `_resume_mission` reconcile (§4.6); plain path unchanged | none |
+| K4 | `TaskManager` pool | one `ThreadPoolExecutor` (4, ≤16) | mission waiting on children in the same pool → deadlock or starvation | separate mission and subtask pools | plain pool unchanged |
+| K5 | `TaskManager.__init__` | `agent_factory: Callable[[], Any]` (zero-arg; injected by API and tests) | specialists need a profile and a mission context | new optional `specialist_factory: Callable[[SpecialistProfile, MissionContext], Agent] | None`; `None` ⇒ `/missions` returns 503 | none |
+| K6 | `Agent`/`Executor` | no cancellation concept | needed for K1 | `cancellation_scope` ContextVar + additive checks (no-op without a scope) | G3 proves no change |
+| K7 | `ApprovalBroker.request` | returns `bool`; deny = timeout = queue-full; in-memory; keyed `(task_id, step_id)` (`approval/broker.py`) | UI needs mission linkage; restart loses pendings | no broker change: linkage via lineage lookup in the API; uniform fail-closed (D14); re-request on resume (§4.5) | none |
+| K8 | `ApprovalBroker.cancel_task` | denies pendings for **one** task id | mission cancel must reach every child | orchestrator iterates in-flight children | none |
+| K9 | `api.approval_callback` | mirrors WAITING_FOR_USER on `request.task_id` (child) only (`api.py:231-249`) | the mission row would not reflect the wait | orchestrator relay is the sole writer of the mission state; callback unchanged | none |
+| K10 | `TaskStore.recover_incomplete` | RUNNING/PLANNING/WAITING → PAUSED; CREATED untouched (`store.py`) | orphan CREATED child placeholders | reconcile matrix starts CREATED children (§4.6) | none |
+| K11 | `TaskStore.list` / `GET /tasks` | all rows, newest first | children and missions mixed with plain tasks | additive optional `kind` filter via lineage join; default output unchanged | none |
+| K12 | `tasks.py` transitions | PLANNING→{RUNNING, FAILED, CANCELLED}; no RUNNING→PLANNING; PENDING→CANCELLED legal | transient planning cannot PAUSE; replans happen while RUNNING | TRANSIENT → FAILED(retryable); replans in RUNNING with events | none (no transition added) |
+| K13 | Planner contract | plan inputs are fixed at planning time; no step-output references (`planner.py`) | a single plan cannot carry a patch hash | inspect→edit subtasks + result passing (§4.2) | none |
+| K14 | `ContextBuilder` | `ContextKind = Literal["memory","document"]`; query = request (`rag/context.py`) | dependency results are not retrieval items | `MissionAwarePlanner` appends a separately budgeted block to the planner's `context=` argument | none |
+| K15 | `PermissionPolicy` | HIGH/MEDIUM → REQUIRES_APPROVAL by default; not env-configurable today | future config could auto-allow inside missions | orchestration invariant rejects auto-allow for subtasks (§5.2 layer 2) | none |
