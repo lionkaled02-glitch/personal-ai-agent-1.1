@@ -31,6 +31,7 @@ from .recovery import (
     DEFAULT_RECOVERY_ERROR,
     RecoveryClass,
     classify_step_for_recovery,
+    inconsistent_terminal_step_error,
     recovery_action,
 )
 
@@ -273,7 +274,13 @@ class TaskStore:
         return by_step
 
     def _classify_recovered_steps(self, db: sqlite3.Connection, task: Task) -> str:
-        """Apply the §4.7 classifier to ``task`` in place; return its error text."""
+        """Apply the §4.7 classifier to ``task`` in place; return its error text.
+
+        Fail closed first: a CANCELLED/FAILED step inside a non-terminal task
+        (an interrupted terminal checkpoint written by older code) makes the
+        task inconsistent; ``resume`` refuses it and it can only be cancelled.
+        """
+        inconsistent_error = inconsistent_terminal_step_error(task)
         events_by_step = self._step_event_types(db, task.id)
         interrupted_error: str | None = None
         approval_error: str | None = None
@@ -292,7 +299,7 @@ class TaskStore:
                 approval_error = approval_error or action.error
             else:
                 interrupted_error = interrupted_error or action.error
-        return interrupted_error or approval_error or DEFAULT_RECOVERY_ERROR
+        return inconsistent_error or interrupted_error or approval_error or DEFAULT_RECOVERY_ERROR
 
     # ------------------------------------------------------------------
     # Lineage (Phase 2 / M2a, §4.3)

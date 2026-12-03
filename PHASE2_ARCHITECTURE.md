@@ -647,6 +647,13 @@ same database's `events` table, filtered by `task_id`, then by `step_id` in the 
 | PENDING | `TOOL_DENIED` | `INCONSISTENT` (unreachable: the executor checkpoints CANCELLED *before* emitting `TOOL_DENIED`) | step PENDING→RUNNING as a fail-closed marker; error `"inconsistent recovery state"` | refused |
 | RUNNING | any | `TOOL_INTERRUPTED` (unchanged Phase 0 behavior) | none | refused |
 
+- **Terminal-checkpoint invariant (M2a review correction, `PHASE2_M2A.md` §7):** the executor persists a CANCELLED
+  or FAILED step **only together with** the terminal task, in one checkpoint, and emits `TOOL_DENIED` /
+  `TASK_CANCELLED` / `TASK_FAILED` after it. No durable state has a non-terminal task with a CANCELLED/FAILED step,
+  and the "CANCELLED is durable before `TOOL_DENIED`" property behind the INCONSISTENT row still holds.
+  Fail-closed for databases written by older code: `recover_incomplete` flags a non-terminal task with such a step
+  as `"inconsistent recovery state: …; inspect or cancel"`, and both `TaskManager.resume` and `Executor.resume`
+  refuse it (API 409). Cancel stays available.
 - The rule is **any `TOOL_STARTED` ever recorded for this (task, step)**, and it is deliberately conservative. For
   example, `TOOL_INPUT_INVALID` implies the body did not run, but it is not special-cased.
 - An approval granted just before the crash but **before** `TOOL_STARTED` is lost by design. The step is
@@ -684,6 +691,9 @@ final checkpoint overwrites the row with the in-memory object.
 | approved, then the token is seen before the tool | `True` | PENDING→CANCELLED (check sits **before** `transition(RUNNING)`) | RUNNING→CANCELLED; row RUNNING (mirror) → CANCELLED | APPROVAL_REQUIRED, TOOL_DENIED{reason: cancel_requested}, TASK_CANCELLED | **no** |
 | approved, no cancel | `True` | PENDING→RUNNING→COMPLETED/FAILED | normal | APPROVAL_REQUIRED, TOOL_STARTED, TOOL_COMPLETED/FAILED | yes, exactly once |
 
+- **Checkpoint ordering (M2a review correction):** for every row above, the step change and the task's terminal
+  transition are written in **one** checkpoint (the earlier "checkpoint" after the step, while the task was still
+  RUNNING, is gone). Event order is unchanged: `TOOL_DENIED` → `TASK_CANCELLED`.
 - **Legality:** every transition is in today's maps. Task: RUNNING→CANCELLED, WAITING_FOR_USER→CANCELLED and
   WAITING_FOR_USER→RUNNING are allowed. Step: PENDING→CANCELLED and PENDING→RUNNING are allowed. **No transition
   is added.** The store does not validate transitions; it persists the executor's object. That object never

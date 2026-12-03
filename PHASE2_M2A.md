@@ -1,6 +1,6 @@
 # NOVA AUTONOMOUS: Phase 2, Milestone M2a (Control Plane)
 
-**Status:** implemented and waiting for review. **M2b has not started.**
+**Status:** implemented; review correction applied (§7) and waiting for review. **M2b has not started.**
 **Branch:** `arena/479d1605-personal-ai-agent-1-1`, base `140415c` (M1 accepted).
 **Spec followed:** `PHASE2_ARCHITECTURE.md` §3.4, §3.4.1, §4.3, §4.7, §4.8, §9.2, §9.3 (M2a row), D11, D13,
 D17(a), D18.
@@ -101,9 +101,9 @@ byte-identical.
 
 | Gate | M1 fix (`140415c`) | **M2a** |
 | --- | --- | --- |
-| pytest (`-o addopts="" -q`) | 1162 passed / 5 skipped | **1230 passed / 5 skipped** |
-| mypy strict | 0 issues / 214 files | **0 issues / 221 files** |
-| ruff format --check | 240 files | **248 files formatted** |
+| pytest (`-o addopts="" -q`) | 1162 passed / 5 skipped | **1230 passed / 5 skipped** (after §7: **1248 / 5**) |
+| mypy strict | 0 issues / 214 files | **0 issues / 221 files** (after §7: **0 / 222**) |
+| ruff format --check | 240 files | **248 files formatted** (after §7: **249**) |
 | ruff check | clean | **clean** |
 | `git diff --quiet -- data` | clean | **clean** (sha256 of all 3 DBs verified after the full run) |
 | stress: 8 control-plane/recovery files × 25 runs | – | **0 failures** (85 tests per run) |
@@ -137,3 +137,85 @@ in `test_resume_recovery.py`.
 Stop for review. After acceptance: **M2b** (orchestrator, serial): `orchestrator.py`, `synthesis.py`,
 `submit_mission`, recovery reconcile; tests C3, C4, C6, C7, D-2, D-3, D-7, D-8, L4, O1, O2, O5–O8, P2–P4, P6,
 CX1, CX2, RA6, RA7, RA9, AF1, AF6, AF7.
+
+## 7. Review correction: terminal-checkpoint crash window
+
+**Finding (review of `837beab`):** `Executor._cancel_for_token` (1) marked the current and remaining PENDING
+steps CANCELLED, (2) **checkpointed while the task was still RUNNING**, (3) emitted `TOOL_DENIED`, and (4)
+called `_cancel_task`, which transitioned the task and checkpointed again. A crash between (2) and (4) left a
+RUNNING task with CANCELLED steps on disk. `recover_incomplete` paused it, the classifier skipped the terminal
+steps, `TaskManager.resume` accepted it (no RUNNING step), and `_execute_remaining`, which skips only
+COMPLETED, handed a CANCELLED step to `_run_step`. For a MEDIUM/HIGH step that meant a new
+`TOOL_REQUESTED`/`APPROVAL_REQUIRED` for a cancelled step, followed by an illegal-transition error.
+
+**Adjacent paths inspected:**
+
+| Path | Same problem? | Action |
+| --- | --- | --- |
+| `_cancel_for_token` (token, M2a) | **yes** | fixed |
+| `denied_by_policy`, `approval_denied`, `permission_backstop` (Phase 0) | **yes**: step CANCELLED checkpointed before the task | fixed (same single checkpoint) |
+| tool failure (Phase 0) | **yes**: step FAILED checkpointed in a RUNNING task | fixed (`_fail_task`'s checkpoint persists both) |
+| step COMPLETED checkpoint | no: a legitimate resumable state | unchanged |
+| verification COMPLETED/FAILED, `_fail_task` | no: one terminal checkpoint | unchanged |
+| `Agent._cancel_before_execution` | no: no checkpoint; the manager saves once, terminal | unchanged |
+| `_mark_cancelled_before_execution`, `_cancel_persisted`, `_maybe_finalize_mission`, `_record_subtask_failure` | no: one save each | unchanged |
+| `recover_incomplete` | no: one UPDATE per task, in one transaction | unchanged |
+
+Observation outside the scope of this fix: a crash during verification leaves a VERIFYING row, which
+`recover_incomplete` (Phase 0) does not pause. It is not a cancellation path and is not reachable with
+CANCELLED steps. Left as is, reported only.
+
+**Correction:**
+1. **Executor: a single terminal checkpoint.** `_cancel_task` now takes `denied_reason`. Every cancel path moves
+   the step(s) to CANCELLED **in memory**, then the task to CANCELLED, writes **one** checkpoint, and only then
+   emits `TOOL_DENIED{denied_reason}` → `TASK_CANCELLED`. The tool-failure path persists the FAILED step
+   (including `step.error`) with the FAILED task in `_fail_task`'s single checkpoint. Event types, order and
+   payloads are unchanged, including D18 (`cancel_requested` vs `approval_denied`) and the plain-task
+   `TASK_CANCELLED` payloads. The final stored task is identical. The only difference is that the inconsistent
+   intermediate checkpoint is never written.
+2. **Recovery fails closed for old databases** (rows written by `837beab` or earlier Phase 0 code):
+   `inconsistent_terminal_step_error(task)` in `task_manager/recovery.py` flags any non-terminal task with a
+   CANCELLED or FAILED step. `recover_incomplete` pauses it with
+   `"inconsistent recovery state: step <id> is <status> while the task was not terminal; inspect or cancel"`
+   (this message takes precedence). The steps are left untouched. The D17(a) classifier is unchanged and
+   still applied.
+3. **Resume refuses such tasks at both layers.** `TaskManager.resume` returns `False` (API 409, no worker
+   submitted). `Executor.resume` raises `TaskStateError` before any transition, checkpoint or event (defense in
+   depth for direct `Agent.resume` callers). `cancel` remains available (inspect, then cancel).
+
+**Behavior impact:** for plain tasks, events, final states and API results are unchanged. The only
+differences: one fewer intermediate checkpoint on the deny/fail paths, and refusal of a PAUSED task that
+carries a CANCELLED/FAILED step. Before this fix, such a task re-requested the step and then failed with an
+illegal transition. No transition was added; Ollama, Gateway, Planner, ToolRuntime, permissions,
+ApprovalBroker, API and transition maps are untouched.
+
+**Regression tests:** `tests/test_m2a_checkpoint_consistency.py`, 18 tests, all deterministic. The crash is a
+`BaseException` raised right after the k-th durable checkpoint, so no code can catch it.
+
+| Test | What it proves |
+| --- | --- |
+| `test_terminal_paths_write_a_single_terminal_checkpoint` ×6 | Scenarios: 3 token paths (before next step, after approval, D18 denial) and 3 Phase 0 paths (approval denied, policy denied, tool failure). No checkpoint ever holds a non-terminal task with a CANCELLED/FAILED step; exactly one terminal checkpoint, which is the last; `TOOL_DENIED` reasons and the `TOOL_DENIED → TASK_CANCELLED` order are preserved. |
+| `test_crash_at_every_checkpoint_recovers_consistently` ×6 | Crash after **every** checkpoint index → fresh store → `recover_incomplete`. Never inconsistent. A crash before the terminal checkpoint leaves only PENDING/COMPLETED steps and no durable `TOOL_DENIED`. A crash after it leaves the task terminal (`recover` → 0). Then `resume`: refused for terminal tasks and subtasks (no worker); for plain tasks it is accepted and finishes with no "resume failed" error, and no finished step is ever requested again. |
+| `test_legacy_intermediate_state_is_refused_not_resumed` ×4 | The exact intermediate rows from the old ordering (837beab token before-step and after-approval, Phase 0 approval denial under the WAITING_FOR_USER mirror, Phase 0 tool failure) plus their durable events → PAUSED with the inconsistent error; steps untouched; `resume` → `False` with no worker and no new events; `cancel` → CANCELLED. |
+| `test_executor_resume_refuses_finished_unsuccessful_step` ×2 | `Agent.resume` on a PAUSED task with a CANCELLED or FAILED step → `TaskStateError`; zero checkpoints, events and tool calls. |
+
+**Mutation checks** (each reverted afterwards):
+
+| Mutation | Result |
+| --- | --- |
+| exact `837beab` `executor.py` restored | **14 of 18 fail** (all six single-checkpoint tests, all six crash-at-every-checkpoint tests, both executor-resume tests) |
+| recovery inconsistency guard removed | 4 fail (legacy) |
+| `TaskManager.resume` guard removed | 4 fail (legacy) |
+| `Executor.resume` guard removed | 2 fail (executor-resume) |
+
+**Note for M2b (no change now):** §4.3 plans "superseded" steps (CANCELLED with `superseded:r<n>`) inside a
+still-RUNNING mission row after a replan (M4). The new fail-closed rule would flag such a mission row as
+inconsistent after a restart. M2b's mission reconcile must therefore treat superseded mission steps
+explicitly, for example by recognising `superseded:` on `kind='mission'` rows only, rather than weakening the
+rule for plain tasks or subtasks. In M2a, mission rows have no steps and mission resume is refused anyway.
+
+**Gates after the correction:** pytest **1248 passed / 5 skipped** (1230 + 18; no existing test changed);
+mypy strict **0 issues / 222 files**; ruff format **249 files** clean; ruff check clean; `data/*.sqlite3`
+byte-identical (sha256 verified after the full run). Stress: 9 control-plane/recovery files × 25 runs →
+**0 failures** (103 tests per run).
+

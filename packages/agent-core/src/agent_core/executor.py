@@ -23,6 +23,13 @@ each step, and after approval but before the tool starts). Unstarted steps
 become CANCELLED and the task becomes CANCELLED with
 ``reason="cancel_requested"``. A tool that already started is never
 interrupted. Without a token in scope (plain tasks) every check is a no-op.
+
+Crash consistency (M2a review): every terminal path moves the step(s) and
+the task to their terminal states **in memory first** and then writes exactly
+**one** checkpoint, before emitting ``TOOL_DENIED`` / ``TASK_CANCELLED`` /
+``TASK_FAILED``. No checkpoint ever persists a non-terminal task together
+with a CANCELLED or FAILED step, so a crash at any point leaves either the
+previous consistent checkpoint or the terminal one.
 """
 
 from __future__ import annotations
@@ -111,6 +118,10 @@ class Executor:
             raise TaskStateError(f"executor requires a task in PAUSED, got {task.state.value}")
         if any(step.status is StepStatus.RUNNING for step in task.steps):
             raise TaskStateError("cannot safely resume a task with an interrupted RUNNING step")
+        if any(step.status in (StepStatus.CANCELLED, StepStatus.FAILED) for step in task.steps):
+            # Fail closed: a non-terminal task never legitimately carries a
+            # finished-unsuccessful step; such a step must never be re-run.
+            raise TaskStateError("cannot safely resume a task with a CANCELLED or FAILED step")
         task.transition(TaskState.RUNNING, now=self._clock())
         self._checkpoint_task(task)
         return self._execute_remaining(task, redact_sensitive_events=redact_sensitive_events)
@@ -197,13 +208,12 @@ class Executor:
         decision = self._permissions.check(tool.spec)
         if decision is PermissionDecision.DENIED:
             step.transition(StepStatus.CANCELLED)
-            self._checkpoint_task(task)
-            self._emit_tool_denied(task, step, "denied_by_policy")
             return self._cancel_task(
                 task,
                 step,
                 f"tool {step.tool_name!r} denied by permission policy",
                 redact_sensitive_events=redact_sensitive_events,
+                denied_reason="denied_by_policy",
             )
         if decision is PermissionDecision.REQUIRES_APPROVAL:
             self._events.emit(
@@ -240,13 +250,12 @@ class Executor:
                         redact_sensitive_events=redact_sensitive_events,
                     )
                 step.transition(StepStatus.CANCELLED)
-                self._checkpoint_task(task)
-                self._emit_tool_denied(task, step, "approval_denied")
                 return self._cancel_task(
                     task,
                     step,
                     f"approval denied for tool {step.tool_name!r}",
                     redact_sensitive_events=redact_sensitive_events,
+                    denied_reason="approval_denied",
                 )
 
         # Cancellation check point: after approval (or for an allowed tool)
@@ -289,13 +298,12 @@ class Executor:
             # Unreachable via this path (we only pass ALLOWED); treated as a
             # denial so no code path can execute an unapproved tool.
             step.transition(StepStatus.CANCELLED)
-            self._checkpoint_task(task)
-            self._emit_tool_denied(task, step, "permission_backstop")
             return self._cancel_task(
                 task,
                 step,
                 str(exc),
                 redact_sensitive_events=redact_sensitive_events,
+                denied_reason="permission_backstop",
             )
 
         if result.ok:
@@ -304,8 +312,10 @@ class Executor:
             self._checkpoint_task(task)
             return True
 
+        # The FAILED step is persisted together with the FAILED task by
+        # _fail_task's single checkpoint (never a FAILED step in a RUNNING
+        # task on disk).
         step.transition(StepStatus.FAILED)
-        self._checkpoint_task(task)
         step.error = result.error
         self._fail_task(
             task,
@@ -339,17 +349,16 @@ class Executor:
         """Stop the task cooperatively because its cancellation token is set.
 
         The current step and every other unstarted step become CANCELLED
-        (PENDING→CANCELLED is legal). ``TOOL_DENIED{cancel_requested}`` is
-        emitted only if the step was already requested (``TOOL_REQUESTED``).
+        (PENDING→CANCELLED is legal) **in memory only**; ``_cancel_task`` then
+        persists them together with the CANCELLED task in one checkpoint.
+        ``TOOL_DENIED{cancel_requested}`` is emitted (after that checkpoint)
+        only if the step was already requested (``TOOL_REQUESTED``).
         """
         if step.status is StepStatus.PENDING:
             step.transition(StepStatus.CANCELLED)
         for other in task.steps:
             if other is not step and other.status is StepStatus.PENDING:
                 other.transition(StepStatus.CANCELLED)
-        self._checkpoint_task(task)
-        if step_requested:
-            self._emit_tool_denied(task, step, "cancel_requested")
         cancel_reason = token.reason or "cancelled"
         return self._cancel_task(
             task,
@@ -357,6 +366,7 @@ class Executor:
             f"task cancelled: {cancel_reason}",
             redact_sensitive_events=redact_sensitive_events,
             cancel_reason=cancel_reason,
+            denied_reason="cancel_requested" if step_requested else None,
         )
 
     def _cancel_task(
@@ -367,10 +377,21 @@ class Executor:
         *,
         redact_sensitive_events: bool,
         cancel_reason: str | None = None,
+        denied_reason: str | None = None,
     ) -> bool:
+        """End the task as CANCELLED with exactly one (terminal) checkpoint.
+
+        Callers have already moved the affected step(s) to CANCELLED in
+        memory. Order: task → CANCELLED, **one** checkpoint, then
+        ``TOOL_DENIED{denied_reason}`` (if given), then ``TASK_CANCELLED``.
+        The CANCELLED step is therefore durable before ``TOOL_DENIED``
+        (the §4.7 property that keeps PENDING + ``TOOL_DENIED`` unreachable).
+        """
         task.error = reason
         task.transition(TaskState.CANCELLED, now=self._clock())
         self._checkpoint_task(task)
+        if denied_reason is not None:
+            self._emit_tool_denied(task, step, denied_reason)
         data: dict[str, object] = (
             {"error_code": "task_cancelled", "tool_name": step.tool_name}
             if redact_sensitive_events

@@ -35,6 +35,7 @@ from ..agent import Agent
 from ..cancellation import CancellationToken, cancellation_scope
 from ..events import AgentEvent, EventType, bounded_text, utc_now
 from ..tasks import StepStatus, Task, TaskState
+from .recovery import inconsistent_terminal_step_error
 from .store import LineageError, TaskLineage, TaskStore
 
 #: Mission-pool ceiling (``NOVA_MAX_ACTIVE_MISSIONS``: default 1, ≤2).
@@ -201,6 +202,10 @@ class TaskManager:
         if task is None or task.state.value != "PAUSED":
             return False
         if any(step.status is StepStatus.RUNNING for step in task.steps):
+            return False
+        if inconsistent_terminal_step_error(task) is not None:
+            # A PAUSED task with a CANCELLED/FAILED step is inconsistent
+            # (interrupted terminal checkpoint); never hand it to a worker.
             return False
         agent = self._agent_factory()
         agent.events.subscribe(self._persist_event)

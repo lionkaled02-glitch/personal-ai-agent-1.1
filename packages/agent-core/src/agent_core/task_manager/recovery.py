@@ -22,7 +22,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 
 from ..events import EventType
-from ..tasks import StepStatus
+from ..tasks import StepStatus, Task
 
 
 class RecoveryClass(StrEnum):
@@ -39,6 +39,30 @@ DEFAULT_RECOVERY_ERROR = "task paused after service restart; explicit resume req
 
 def tool_interrupted_error(tool_name: str) -> str:
     return f"interrupted after tool {tool_name[:120]} started; inspect or cancel"
+
+
+#: Step statuses that must never appear in a non-terminal task. The executor
+#: persists them only together with the terminal task (single checkpoint);
+#: databases written by older code can still hold the intermediate state.
+UNFINISHED_TASK_FORBIDDEN_STEPS = frozenset({StepStatus.CANCELLED, StepStatus.FAILED})
+
+
+def inconsistent_terminal_step_error(task: Task) -> str | None:
+    """Fail-closed check: a non-terminal task with a CANCELLED/FAILED step.
+
+    Returns the recovery error text, or None when the task is consistent.
+    Such a task must never be resumed: its finished step would be handed to
+    the executor again (an illegal transition) or, worse, re-requested.
+    """
+    if task.is_terminal():
+        return None
+    for step in task.steps:
+        if step.status in UNFINISHED_TASK_FORBIDDEN_STEPS:
+            return (
+                f"{INCONSISTENT_ERROR}: step {step.id[:64]} is {step.status.value} "
+                "while the task was not terminal; inspect or cancel"
+            )
+    return None
 
 
 _PRE_START = frozenset({EventType.TOOL_REQUESTED.value, EventType.APPROVAL_REQUIRED.value})
