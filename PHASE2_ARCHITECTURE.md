@@ -658,6 +658,14 @@ same database's `events` table, filtered by `task_id`, then by `step_id` in the 
   checkpoint with no terminal event, or the terminal task with all of its terminal events exactly once. Recovery
   needs no repair step. `TOOL_DENIED` can never be durable without the CANCELLED step (INCONSISTENT row stays
   unreachable). Checkpoints that do not accept `events=` (test doubles) keep the old save-then-emit order.
+- **Fail closed (`PHASE2_M2A.md` §9.1):** a terminal event is published only after its task + event transaction
+  committed. If that save fails, nothing is published and the worker raises `TerminalPersistenceError` (logged).
+  A task that is already terminal never receives a second terminal event. A genuinely absent row is an explicit
+  event-only case.
+- **Event ordering contract (§9.3):** `TaskStore.events` returns durable insertion order (SQLite `rowid` =
+  commit order; writes are serialized), independent of timestamps. `after_event_id` is resolved to its rowid on
+  every call and returns strictly later events, so pagination and the WebSocket re-drain never duplicate or skip.
+  No schema change.
   Fail-closed for databases written by older code: `recover_incomplete` flags a non-terminal task with such a step
   as `"inconsistent recovery state: …; inspect or cancel"`, and both `TaskManager.resume` and `Executor.resume`
   refuse it (API 409). Cancel stays available.
@@ -702,6 +710,10 @@ final checkpoint overwrites the row with the in-memory object.
   transition **and** the `TOOL_DENIED` / `TASK_CANCELLED` events are written in **one** SQLite transaction (the
   earlier "checkpoint" after the step, while the task was still RUNNING, is gone; §8 moved the terminal events
   into the same transaction). Event types, payloads and order are unchanged: `TOOL_DENIED` → `TASK_CANCELLED`.
+- **Mission `TASK_CANCELLED` delivery (`PHASE2_M2A.md` §9.2):** written in one transaction with the CANCELLED mission
+  row. In M2a a mission has no `EventBus`; WebSocket and REST consumers read it from the durable store. **M2b
+  constraint:** once the orchestrator's mission bus exists, it must publish the *same* event object only after the
+  commit (same `event_id` → no duplicate row).
 - **Legality:** every transition is in today's maps. Task: RUNNING→CANCELLED, WAITING_FOR_USER→CANCELLED and
   WAITING_FOR_USER→RUNNING are allowed. Step: PENDING→CANCELLED and PENDING→RUNNING are allowed. **No transition
   is added.** The store does not validate transitions; it persists the executor's object. That object never

@@ -1,6 +1,6 @@
 # NOVA AUTONOMOUS: Phase 2, Milestone M2a (Control Plane)
 
-**Status:** implemented; review corrections applied (§7, §8) and waiting for review. **M2b has not started.**
+**Status:** implemented; review corrections applied (§7, §8, §9) and waiting for review. **M2b has not started.**
 **Branch:** `arena/479d1605-personal-ai-agent-1-1`, base `140415c` (M1 accepted).
 **Spec followed:** `PHASE2_ARCHITECTURE.md` §3.4, §3.4.1, §4.3, §4.7, §4.8, §9.2, §9.3 (M2a row), D11, D13,
 D17(a), D18.
@@ -101,9 +101,9 @@ byte-identical.
 
 | Gate | M1 fix (`140415c`) | **M2a** |
 | --- | --- | --- |
-| pytest (`-o addopts="" -q`) | 1162 passed / 5 skipped | **1230 passed / 5 skipped** (after §7: **1248 / 5**; after §8: **1272 / 5**) |
-| mypy strict | 0 issues / 214 files | **0 issues / 221 files** (after §7 and §8: **0 / 222**) |
-| ruff format --check | 240 files | **248 files formatted** (after §7 and §8: **249**) |
+| pytest (`-o addopts="" -q`) | 1162 passed / 5 skipped | **1230 passed / 5 skipped** (after §7: **1248 / 5**; after §8: **1272 / 5**; after §9: **1289 / 5**) |
+| mypy strict | 0 issues / 214 files | **0 issues / 221 files** (after §7 and §8: **0 / 222**; after §9: **0 / 224**) |
+| ruff format --check | 240 files | **248 files formatted** (after §7 and §8: **249**; after §9: **251**) |
 | ruff check | clean | **clean** |
 | `git diff --quiet -- data` | clean | **clean** (sha256 of all 3 DBs verified after the full run) |
 | stress: 8 control-plane/recovery files × 25 runs | – | **0 failures** (85 tests per run) |
@@ -256,8 +256,8 @@ The single terminal checkpoint stays single; it now also carries the terminal ev
    terminal). Same final state and events; one extra, terminal, checkpoint.
 5. **TaskManager terminal paths** (`manager.py`): the resume-failure path and `_record_subtask_failure` use
    `_save_with_event`, which (for a real `EventBus`) builds the `TASK_FAILED` event, saves it atomically with the
-   terminal task, then publishes it. Both halves stay independently best-effort (`suppress(Exception)`), as
-   before; a duck-typed bus without `build`/`publish` keeps the old order (used by
+   terminal task, then publishes it. *(Superseded by §9.1: a failed save no longer publishes and is no longer
+   swallowed.)* A duck-typed bus without `build`/`publish` keeps the old order (used by
    `test_cancel_resume_gaps.py`, unmodified). `_maybe_finalize_mission` now writes the CANCELLED mission row
    and its `TASK_CANCELLED` in one `save(..., events=[...])` call instead of `save` + `append_event`.
 
@@ -313,7 +313,7 @@ added; Ollama, Gateway, Planner, ToolRuntime, permissions, ApprovalBroker, API a
   checkpoint once verification finishes.
 - **M2b superseded mission steps:** mission reconcile must handle superseded CANCELLED mission steps
   (`superseded:r<n>`, `kind='mission'`) explicitly, without weakening the plain/subtask fail-closed rule (§7).
-- **Observation (pre-existing, not changed):** `TaskStore.events` orders by `(timestamp, id)`. Two events with
+- **Observation (resolved in §9.3):** `TaskStore.events` ordered by `(timestamp, id)`. Two events with
   an identical timestamp are therefore read back in event-id (random UUID) order. This was equally true before
   §8, since ids and timestamps are assigned the same way, and no test with the real clock has hit it.
   Reported only.
@@ -322,3 +322,125 @@ added; Ollama, Gateway, Planner, ToolRuntime, permissions, ApprovalBroker, API a
 files**; ruff format **249 files** clean; ruff check clean; `data/*.sqlite3` byte-identical (`git diff --quiet --
 data` and sha256 verified after the full run). Stress: 9 control-plane/recovery files × 25 runs → **0 failures**
 (127 tests per run).
+
+## 9. Review correction #3: final audit of `feaef16`
+
+Three points, each fixed in place. The one-transaction terminal checkpoint is unchanged.
+
+### 9.1 Fail-closed worker-failure paths (`TaskManager._save_with_event`)
+
+**Finding:** the atomic `store.save(task, events=[…])` was wrapped in `suppress(Exception)`, and `bus.publish(event)`
+ran regardless. A failed save could therefore still publish a terminal event (the inverse inconsistency), and the
+failure was silent.
+
+**Contract now** (`manager.py`, docstrings of `_save_with_event` and `_record_subtask_failure`):
+
+| Situation | Saved | Published | Result |
+| --- | --- | --- | --- |
+| task present, save **succeeds** | task + event, one transaction | the same event, after the commit | `"persisted"` |
+| task present, save **fails** | nothing | **nothing** | `TerminalPersistenceError` (new; chained to the cause), logged at ERROR on `agent_core.task_manager` |
+| task **genuinely absent** (no row; subtask path only) | nothing | `TASK_FAILED` **event-only**; the persistence subscriber stores it once | `"event_only"` |
+| subtask row **already terminal** | nothing | **nothing** (its terminal events were committed with its terminal checkpoint) | — |
+| subtask row **unreadable** (`store.get` raises) | nothing | **nothing** | `TerminalPersistenceError`, logged |
+| resume failure with the in-memory task **already terminal** | nothing | **nothing** | the original exception is re-raised, logged |
+| live subscriber fails **after** a successful commit | — | partially | logged, not propagated: the durable record is complete |
+
+The last three rows also remove a second way to get contradictory audit trails. Before, a failure at or after a
+task's own terminal checkpoint added a second terminal event (for example `TASK_FAILED` after a committed
+`TASK_CANCELLED`).
+
+**Error visibility and cleanup:** the worker raises instead of returning a task, so its future carries the error
+rather than a false success, and the failure is logged (task id, event type and exception class only; no
+payloads). The durable row is left as it was, never falsely FAILED. Cleanup is unchanged: `_run_subtask`'s
+`finally` still runs `_maybe_finalize_mission`, and a mission cancel still cascades to the stranded non-terminal
+child (`_cancel_persisted`) and finalizes the mission (tested).
+
+**Plain-task behaviour preserved:** a resume failure on a PAUSED task (PAUSED→FAILED is illegal) still durably
+records `"resume failed: …"` and still emits `TASK_FAILED`. Only now that event is published after the commit.
+`test_cancel_resume_gaps.py` is unmodified and green; its duck-typed bus keeps save-then-emit under the same
+fail-closed rule.
+
+### 9.2 Mission terminal event dispatch
+
+**Finding:** `_maybe_finalize_mission` writes `TASK_CANCELLED` through `TaskStore.save(events=…)` but never
+publishes it.
+
+**Event-consumer contract (inspected):**
+- **WebSocket `/ws/tasks/{id}` and REST `/tasks/{id}/events` read the durable store** (`TaskManager.events` →
+  `TaskStore.events`, cursor-paginated, polled every 0.25 s, with a re-drain once the task is terminal). They never
+  subscribe to an `EventBus`, so they **do** receive the mission's `TASK_CANCELLED`. Now tested end to end.
+- **In-process `EventBus` subscribers:** a mission has **no agent and no `EventBus` in M2a**
+  (`register_mission` only writes the row, lineage and token). There is no live subscriber to publish to, and
+  creating a bus with no subscribers would be dead code.
+
+**Decision:** live in-process dispatch of mission events is **intentionally deferred to M2b**, the milestone
+that introduces the orchestrator's mission bus and relay (`PHASE2_ARCHITECTURE.md` §3.3). The review asked
+whether this was deferred to M3; it belongs in M2b because that is where the bus first exists. Constraint
+recorded in code and in §4.8: M2b must publish the **same** `cancelled` `AgentEvent` object only after the
+commit, so the same `event_id` means no duplicate row. The event is now held in a named variable for exactly
+that purpose.
+
+### 9.3 Deterministic event ordering
+
+**Finding:** `TaskStore.events` ordered by `(timestamp, id)`. With equal timestamps (fixed clock or a coarse OS
+clock), random UUID ids scrambled creation order. The `(timestamp, id)` cursor could also skip an event committed
+with an earlier timestamp after a reader had passed it.
+
+**Ordering contract (`store.py`, `TaskStore.events` docstring; `PHASE2_ARCHITECTURE.md` §4.7):**
+- **Order is the durable insertion order: SQLite `rowid`, which is commit order.** Writes are serialized (the
+  store lock plus SQLite's single writer), so rowids grow with every committed insert, and a reader never sees a
+  later rowid before an earlier one. Within a task this is creation order: the worker emits sequentially, and a
+  terminal checkpoint inserts its events in build order (`TOOL_DENIED` before `TASK_CANCELLED`).
+- **`after_event_id`** is resolved to its rowid on every call and returns strictly later rows. Pagination and the
+  WebSocket re-drain therefore never duplicate or skip, even while a writer appends between pages. An unknown
+  cursor still restarts from the first event (unchanged). Cursors stay event ids, never raw rowids.
+- **No schema change.** `events` is an ordinary rowid table, so `data/*.sqlite3` is not touched and existing
+  databases get the same contract on read. No code deletes events or runs `VACUUM`. A future `VACUUM` could
+  renumber rowids, but cursors are re-resolved by event id on every call.
+
+### 9.4 Tests
+
+New file `packages/agent-core/tests/test_m2a_event_delivery.py` (15 tests):
+
+| Test | Proves |
+| --- | --- |
+| `test_resume_failure_with_failing_atomic_save_publishes_nothing` | A store whose atomic save raises leads to no live and no durable `TASK_FAILED`, a row still PAUSED with no error, an ERROR log, and a worker that raises `TerminalPersistenceError` (cause: the I/O error). |
+| `test_subtask_failure_with_failing_atomic_save_publishes_nothing_and_stays_cancellable` | Same for a subtask; a mission cancel then still ends the child (CANCELLED) and the mission. |
+| `test_subtask_failure_with_unreadable_store_publishes_nothing` | `store.get` raising leads to nothing published or stored, and an ERROR log. |
+| `test_subtask_failure_for_absent_row_is_event_only` | No row means nothing saved, no row recreated, and `TASK_FAILED` published and stored exactly once with the same id. |
+| `test_save_with_event_outcomes` | `"event_only"` versus `"persisted"`; one stored row, not two. |
+| `test_subtask_failure_after_terminal_checkpoint_adds_no_terminal_event` | A committed `TASK_CANCELLED` stays the only terminal event. |
+| `test_resume_failure_after_terminal_in_memory_adds_no_terminal_event` | Nothing published or claimed, an ERROR log, and the original error re-raised. |
+| `test_executor_terminal_checkpoint_failure_publishes_no_terminal_event` | The executor's atomic checkpoint failing means neither `TOOL_DENIED` nor `TASK_CANCELLED` is live or durable; the previous checkpoint is kept. |
+| `test_mission_cancelled_event_is_available_through_the_read_path` | The mission `TASK_CANCELLED` (D18 payload) is readable via `TaskManager.events`; the cursor after it is empty; the event survives a restart. |
+| `test_fixed_clock_events_keep_creation_order` ×5 | All events share one timestamp; durable order equals `EventBus.history` order; the tail is `TOOL_DENIED → TASK_CANCELLED`. |
+| `test_pagination_with_identical_timestamps_never_skips_or_duplicates` | 250 or more events with one timestamp and random ids; pages of 7 while a writer appends give exact order with no duplicate or skip; an unknown cursor restarts; other tasks don't leak in. |
+
+New file `apps/backend/tests/test_m2a_event_delivery_ws.py` (2 tests): the mission `TASK_CANCELLED` arrives over
+the WebSocket (then `TASK_STREAM_COMPLETE`) and REST; 451 events with identical timestamps and random ids,
+ending `TOOL_DENIED → TASK_CANCELLED`, stream in insertion order exactly once across page boundaries.
+
+**Mutation checks** (each reverted; sources verified byte-identical), over the 59 tests of the two new files plus
+`test_m2a_checkpoint_consistency.py`:
+
+| Mutation | Fails |
+| --- | --- |
+| A: a failed save is swallowed and the event still published (`feaef16` behaviour) | 2 |
+| B: `_resume` terminal guard removed (second terminal event) | 1 |
+| C: `_record_subtask_failure` publishes for an already-terminal row | 1 |
+| D: unreadable store treated as absent (event published) | 1 |
+| E: `feaef16` `(timestamp, id)` ordering restored | 7 |
+| F: cursor `rowid >= ?` (re-delivers the cursor event) | 4 |
+
+### 9.5 Deferred and observations
+
+- **Deferred to M2b:** live in-process publish of mission events (§9.2).
+- **Observation, M2a-owned, not changed (event types and payloads are frozen for this review):** a crashed
+  child whose row is still CREATED (CREATED→FAILED is illegal) becomes CANCELLED but carries `TASK_FAILED`. M2b's
+  reconcile reads child *state*, not this event. Aligning the event type is proposed for M2b.
+- **Retained constraints:** the VERIFYING-recovery gap (§7) and the M2b handling of superseded CANCELLED mission
+  steps (§7) are unchanged.
+
+**Gates after correction #3:** pytest **1289 passed / 5 skipped** (1272 + 17); mypy strict **0 issues / 224
+files**; ruff format **251 files** clean; ruff check clean; `data/*.sqlite3` byte-identical. Stress: 10
+control-plane/recovery files × 25 runs → **0 failures** (142 tests per run).

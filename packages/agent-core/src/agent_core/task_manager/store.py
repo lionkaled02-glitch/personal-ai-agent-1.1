@@ -532,30 +532,39 @@ class TaskStore:
     def events(
         self, task_id: str, limit: int = 200, after_event_id: str | None = None
     ) -> builtins.list[dict[str, Any]]:
+        """Events of ``task_id`` in **durable insertion order** (M2a review).
+
+        Ordering contract: SQLite ``rowid`` order, i.e. commit order. Writes
+        are serialised (``self._lock`` + SQLite's single writer), so rowids
+        grow with every committed insert and a reader can never see a later
+        rowid before an earlier one. For one task this is its creation
+        order: a task's events are emitted sequentially by its worker, and
+        a terminal checkpoint inserts its events in build order. It does not
+        depend on timestamps, so equal timestamps (fixed clock, coarse OS
+        clock) keep creation order; timestamps stay in the payload as data.
+
+        ``after_event_id`` is resolved to its rowid on every call and returns
+        strictly later events, so pagination and the WebSocket re-drain never
+        duplicate or skip an event. An unknown cursor still restarts from the
+        first event (unchanged). Cursors are event ids, never raw rowids.
+        """
         limit = max(1, min(limit, 1000))
         with self._lock, self._connect() as db:
+            cursor_row = None
             if after_event_id:
-                row = db.execute(
-                    "SELECT timestamp, id FROM events WHERE id=? AND task_id=?",
+                cursor_row = db.execute(
+                    "SELECT rowid FROM events WHERE id=? AND task_id=?",
                     (after_event_id, task_id),
                 ).fetchone()
-                if row:
-                    rows = db.execute(
-                        "SELECT payload FROM events WHERE task_id=? AND "
-                        "(timestamp > ? OR (timestamp = ? AND id > ?)) "
-                        "ORDER BY timestamp ASC, id ASC LIMIT ?",
-                        (task_id, row[0], row[0], row[1], limit),
-                    ).fetchall()
-                else:
-                    rows = db.execute(
-                        "SELECT payload FROM events WHERE task_id=? "
-                        "ORDER BY timestamp ASC, id ASC LIMIT ?",
-                        (task_id, limit),
-                    ).fetchall()
+            if cursor_row:
+                rows = db.execute(
+                    "SELECT payload FROM events WHERE task_id=? AND rowid > ? "
+                    "ORDER BY rowid ASC LIMIT ?",
+                    (task_id, cursor_row[0], limit),
+                ).fetchall()
             else:
                 rows = db.execute(
-                    "SELECT payload FROM events WHERE task_id=? "
-                    "ORDER BY timestamp ASC, id ASC LIMIT ?",
+                    "SELECT payload FROM events WHERE task_id=? ORDER BY rowid ASC LIMIT ?",
                     (task_id, limit),
                 ).fetchall()
         return [json.loads(row[0]) for row in rows]

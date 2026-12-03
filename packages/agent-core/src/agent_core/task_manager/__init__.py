@@ -1,4 +1,4 @@
-from .manager import MissionControlError, TaskManager
+from .manager import MissionControlError, TaskManager, TerminalPersistenceError
 from .store import DuplicateSubtaskError, LineageError, TaskLineage, TaskStore
 from .worker import WorkerRuntime, WorkerRuntimeError, WorkerSnapshot
 
@@ -9,6 +9,7 @@ __all__ = [
     "TaskLineage",
     "TaskManager",
     "TaskStore",
+    "TerminalPersistenceError",
     "WorkerRuntime",
     "WorkerRuntimeError",
     "WorkerSnapshot",

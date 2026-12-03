@@ -24,12 +24,13 @@ There is no mission runner here: ``Orchestrator``/``submit_mission`` are M2b.
 from __future__ import annotations
 
 import builtins
+import logging
 import uuid
 from collections.abc import Callable
 from concurrent.futures import Executor, Future, ThreadPoolExecutor
-from contextlib import ExitStack, suppress
+from contextlib import ExitStack
 from threading import Lock, RLock
-from typing import Any
+from typing import Any, Literal
 
 from ..agent import Agent
 from ..cancellation import CancellationToken, cancellation_scope
@@ -38,11 +39,21 @@ from ..tasks import StepStatus, Task, TaskState
 from .recovery import inconsistent_terminal_step_error
 from .store import LineageError, TaskLineage, TaskStore
 
+_LOG = logging.getLogger("agent_core.task_manager")
+
 #: Mission-pool ceiling (``NOVA_MAX_ACTIVE_MISSIONS``: default 1, ≤2).
 MAX_ACTIVE_MISSIONS_LIMIT = 2
 #: Subtask-pool size in M2 (serial). M4 may raise it to ≤2.
 M2_PARALLEL_SUBTASKS = 1
 MISSION_CANCEL_REASON = "mission_cancelled"
+
+
+class TerminalPersistenceError(RuntimeError):
+    """A worker-failure path could not persist the terminal task + event.
+
+    Nothing was published for it (fail closed). Raised from the worker so
+    its future carries the error instead of a false success; also logged.
+    """
 
 
 class MissionControlError(RuntimeError):
@@ -222,9 +233,21 @@ class TaskManager:
             # A resume failure must never vanish inside a fire-and-forget
             # future: the API already reported success, so the durable task
             # is the only place the user can see what went wrong.
+            if task.is_terminal():
+                # Failure at or after the terminal checkpoint: its terminal
+                # events were committed atomically with it (or not at all).
+                # Never add a second, contradictory terminal event.
+                _LOG.error(
+                    "resume of task %s failed after it became terminal: %s",
+                    task.id,
+                    type(exc).__name__,
+                )
+                raise
             task.error = f"resume failed: {exc}"
-            if not task.is_terminal() and task.can_transition(TaskState.FAILED):
+            if task.can_transition(TaskState.FAILED):
                 task.transition(TaskState.FAILED, now=task.updated_at)
+            # Raises TerminalPersistenceError (nothing published) if the
+            # task + TASK_FAILED transaction fails: never a false success.
             self._save_with_event(agent, task, EventType.TASK_FAILED, {"error": task.error})
             return task
         self.store.save(result)
@@ -395,19 +418,37 @@ class TaskManager:
             self._maybe_finalize_mission(mission_id, finished_task_id=task_id)
 
     def _record_subtask_failure(self, agent: Agent, task_id: str, exc: Exception) -> None:
+        """Make a crashed child terminal (fail closed; see ``_save_with_event``).
+
+        - row present, non-terminal → FAILED (CANCELLED where FAILED is not a
+          legal transition) + ``TASK_FAILED``, one transaction, then publish;
+        - row already terminal → nothing: its terminal events were committed
+          with its terminal checkpoint; a second terminal event would
+          contradict them;
+        - row genuinely absent → event-only ``TASK_FAILED`` (defined below);
+        - store unreadable or the save fails → ``TerminalPersistenceError``,
+          nothing published.
+        """
         error = bounded_text(f"subtask failed: {type(exc).__name__}", 200)
-        stored: Task | None = None
         try:
-            candidate = self.store.get(task_id)
-            if candidate is not None and not candidate.is_terminal():
-                candidate.error = error
-                if candidate.can_transition(TaskState.FAILED):
-                    candidate.transition(TaskState.FAILED, now=utc_now())
-                else:
-                    candidate.transition(TaskState.CANCELLED, now=utc_now())
-                stored = candidate
-        except Exception:
-            stored = None  # nothing to save; the event is still announced
+            stored = self.store.get(task_id)
+        except Exception as read_exc:
+            _LOG.error(
+                "cannot read subtask %s to record its failure: %s",
+                task_id,
+                type(read_exc).__name__,
+            )
+            raise TerminalPersistenceError(
+                f"cannot record failure of subtask {task_id}"
+            ) from read_exc
+        if stored is not None and stored.is_terminal():
+            return
+        if stored is not None:
+            stored.error = error
+            if stored.can_transition(TaskState.FAILED):
+                stored.transition(TaskState.FAILED, now=utc_now())
+            else:
+                stored.transition(TaskState.CANCELLED, now=utc_now())
         self._save_with_event(
             agent, stored, EventType.TASK_FAILED, {"error": error}, task_id=task_id
         )
@@ -420,31 +461,62 @@ class TaskManager:
         data: dict[str, Any],
         *,
         task_id: str | None = None,
-    ) -> None:
-        """Best-effort terminal save + event for worker-failure paths.
+    ) -> Literal["persisted", "event_only"]:
+        """Terminal save + event for worker-failure paths (fail closed).
 
-        With a real :class:`EventBus` the event is built first, persisted in
-        the **same** transaction as ``task`` and then published with the same
-        id (the persistence subscriber ignores the duplicate) — so a crash
-        cannot leave the terminal task without its terminal event (M2a
-        review). Any other bus keeps the previous save-then-emit order.
-        Each half stays independently best-effort, as before.
+        ``task`` given → the task row and the event commit in **one**
+        transaction (real :class:`EventBus`: built first, then published
+        with the same id, which the persistence subscriber ignores). The
+        event is published **only after that commit succeeded**. If the save
+        raises, nothing is published and :class:`TerminalPersistenceError` is
+        raised (chained, logged): the failure is never reported as success.
+        Returns ``"persisted"``.
+
+        ``task is None`` → the row is genuinely absent (never created or
+        removed out of band). **Event-only:** nothing is written to the task
+        table; the event is published so live listeners and the persistence
+        subscriber still record that the worker failed for ``task_id``.
+        Returns ``"event_only"``.
+
+        After a successful commit, a failing live subscriber is logged and
+        not propagated: the durable record is already complete.
+        A duck-typed bus without ``build``/``publish`` keeps save-then-emit,
+        with the same fail-closed rule.
         """
         target = task.id if task is not None else task_id
         bus = agent.events
-        if isinstance(bus, EventBus):
-            event = bus.build(event_type, task_id=target, data=data)
-            if task is not None:
-                with suppress(Exception):
-                    self.store.save(task, events=[event.to_dict()])
-            with suppress(Exception):
-                bus.publish(event)
-            return
+        event = (
+            bus.build(event_type, task_id=target, data=data) if isinstance(bus, EventBus) else None
+        )
         if task is not None:
-            with suppress(Exception):
-                self.store.save(task)
-        with suppress(Exception):
-            bus.emit(event_type, task_id=target, data=data)
+            try:
+                if event is not None:
+                    self.store.save(task, events=[event.to_dict()])
+                else:
+                    self.store.save(task)
+            except Exception as exc:
+                _LOG.error(
+                    "terminal save of task %s failed; %s not published: %s",
+                    target,
+                    event_type.value,
+                    type(exc).__name__,
+                )
+                raise TerminalPersistenceError(
+                    f"terminal state of task {target} was not persisted"
+                ) from exc
+        try:
+            if event is not None:
+                bus.publish(event)
+            else:
+                bus.emit(event_type, task_id=target, data=data)
+        except Exception as exc:
+            _LOG.error(
+                "live dispatch of %s for task %s failed: %s",
+                event_type.value,
+                target,
+                type(exc).__name__,
+            )
+        return "persisted" if task is not None else "event_only"
 
     def _submit_mission_job(self, mission_id: str, job: Callable[[CancellationToken], Any]) -> None:
         """Run a mission-level job on the mission pool inside the mission scope.
@@ -542,23 +614,26 @@ class TaskManager:
                         step.error = reason
                 mission.transition(TaskState.CANCELLED, now=utc_now())
                 mission.error = f"mission cancelled: {reason}"
-                # Terminal mission + TASK_CANCELLED in one transaction.
-                self.store.save(
-                    mission,
-                    events=[
-                        AgentEvent(
-                            type=EventType.TASK_CANCELLED,
-                            task_id=mission_id,
-                            event_id=str(uuid.uuid4()),
-                            timestamp=utc_now(),
-                            data={
-                                "error_code": "task_cancelled",
-                                "reason": "cancel_requested",
-                                "cancel_reason": reason,
-                            },
-                        ).to_dict()
-                    ],
+                cancelled = AgentEvent(
+                    type=EventType.TASK_CANCELLED,
+                    task_id=mission_id,
+                    event_id=str(uuid.uuid4()),
+                    timestamp=utc_now(),
+                    data={
+                        "error_code": "task_cancelled",
+                        "reason": "cancel_requested",
+                        "cancel_reason": reason,
+                    },
                 )
+                # Terminal mission + TASK_CANCELLED in one transaction.
+                # Delivery contract (M2a): a mission has no agent and hence no
+                # in-process EventBus, so there is no live subscriber to
+                # publish to. Consumers read mission events from the durable
+                # store (``TaskManager.events``: REST ``/events`` and the
+                # WebSocket, which polls it). M2b's orchestrator introduces the
+                # mission bus; it must publish this same ``cancelled`` object
+                # only after this commit (same event_id → no duplicate row).
+                self.store.save(mission, events=[cancelled.to_dict()])
             for child in children:
                 self._tokens.pop(child.task_id, None)
             self._tokens.pop(mission_id, None)
