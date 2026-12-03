@@ -2,14 +2,15 @@
 
 **Status:** v3 **approved**, including **D17(a)** (§0.2). Milestone **M1 (contracts, no wiring)** is
 implemented in `packages/agent-core/src/agent_core/orchestration/`; see `PHASE2_M1.md`. M1 changes no
-existing module. M2a and later have **not** started.
+existing module. Milestone **M2a (control plane)** is implemented, including the D17(a) recovery fix; see
+`PHASE2_M2A.md`. M2b and later have **not** started.
 **Baseline:** branch `arena/479d1605-personal-ai-agent-1-1` @ `293050e` (v3 of this document; v2 `de33e39`;
 v1 `28291e0`; Phase 0 + Phase 1 `259f8c3`). Design-time gates: pytest **1009 passed / 5 skipped**, mypy strict **0 issues / 203 files**,
 ruff + format clean.
 **Constraints honored:** one unified system, **one central orchestrator**, **no second execution engine**.
 Phase 1 (Ollama provider + file-scoped `urllib.request` allowlist) and the permission system stay intact.
 Phase 0 (API security, cancel/resume rules) stays intact with **exactly one approved exception**: the D17(a)
-recovery fix (§0.2, §4.7), to be implemented in M2a. No other Phase 0 behavior changes.
+recovery fix (§0.2, §4.7), implemented in M2a. No other Phase 0 behavior changes.
 
 > **Input note:** `nova-agent-source.zip` is **still not present**. §7 remains **PENDING INPUT**.
 
@@ -79,7 +80,7 @@ cancel rules (including `cancel()` → False for a running plain task without an
 Existing tests such as `test_recover_pauses_nonterminal_tasks` and
 `test_recovery_does_not_make_interrupted_step_resumable` must pass **unmodified**.
 
-**When:** implemented in **M2a** with RA1–RA5 and RA8 for plain tasks as well. **M1 does not implement it.**
+**When:** implemented in **M2a** with RA1–RA5 and RA8 for plain tasks as well (✅ done, `PHASE2_M2A.md`). **M1 does not implement it.**
 M1 touches no existing module (no `executor.py`, `agent.py`, TaskManager, TaskStore or API change).
 
 ### 0.3 M1 review correction: generic `ProviderError` is its own class
@@ -515,8 +516,11 @@ CREATE TABLE IF NOT EXISTS mission_plan_revisions (
 ```
 
 - **Plain tasks have no lineage row.** Absence means `kind='task'`, so existing rows, tests and
-  `data/*.sqlite3` need no migration. The tables are created lazily with `IF NOT EXISTS`, the same way the
-  store already creates `tasks`/`events`/`idempotency`.
+  `data/*.sqlite3` need no migration. The tables are created lazily with `IF NOT EXISTS`. **M2a refinement:**
+  they are created on the **first lineage write** (`create_mission`), not when the store is opened, and
+  lineage reads on a database without them return "no lineage". `api.py` builds its default app at import
+  time, so opening on construction would have modified every existing database, including the tracked
+  `data/tasks.sqlite3`, even with no mission.
 - **Write ordering:** (1) mission placeholder + lineage(mission) in one transaction → (2) plan revision →
   (3) mission steps checkpoint → (4) per subtask: child placeholder + lineage(subtask) in one transaction
   (`create_subtask`) → (5) mission step RUNNING + `output.child_task_id` checkpoint → (6) submit future.
@@ -1003,7 +1007,7 @@ no sleeps-as-synchronization: waits use bounded `Event.wait` and terminal-state 
 | Milestone | Scope | Acceptance |
 | --- | --- | --- |
 | **M1: Contracts (no wiring)** ✅ done, see `PHASE2_M1.md` | `contracts.py`, `validation.py`, `specialists.py` (profiles + `effective_tools` + invariant), `mission_planner.py` (Model decomposer; the deterministic `MockMissionPlanner` moves to M2b, where mock-mode wiring needs it), `context.py` | P1, P5 (unit level), D-1…D-8 (decomposer/contract level), O3 (formatting level) + G1–G2; **zero changes to existing modules** |
-| **M2a: Control plane** | `cancellation.py`, executor/agent hooks, store lineage tables + `create_subtask`, TaskManager pools/tokens/`submit_subtask`/lineage-aware cancel | C1, C2, C5, C8, C10, L1–L3, L6, L7, G3–G4; **v3:** CX3–CX6, RA3–RA5, RA8, AF4, AF8; RA1/RA2 for plain tasks (D17(a), approved) |
+| **M2a: Control plane** ✅ done, see `PHASE2_M2A.md` | `cancellation.py`, executor/agent hooks, store lineage tables + `create_subtask`, TaskManager pools/tokens/`submit_subtask`/lineage-aware cancel | C1, C2, C5, C8, C10, L1–L3, L6, L7, G3–G4; **v3:** CX3–CX6, RA3–RA5, RA8, AF4, AF8; RA1/RA2 for plain tasks (D17(a), approved) |
 | **M2b: Orchestrator (serial)** | `orchestrator.py`, `synthesis.py`, `submit_mission`, recovery reconcile | C3, C4, C6, C7, D-2, D-3, D-7, D-8, L4, O1, O2, O5–O8, P2–P4, P6; **v3:** CX1, CX2, RA6, RA7, RA9, AF1, AF6, AF7 |
 | **M3: API, events & approvals** | `POST/GET /missions`, new events, `/approvals` enrichment + previews, 409 rules | C9, A1, A2, A4–A10, L8, auth parametrization incl. `/missions`; **v3:** AF2, AF3 (API-level) |
 | **M4: Routing, parallelism, replan, budgets, coding post-check, media tools** | §6, pool ≤2, `NOVA_*` budgets, replan + revisions, D5 | A3, D-4, D-5, L5, O4, O9, O10, P7, P8 + concurrency matrix; **v3:** AF5 |
@@ -1030,8 +1034,8 @@ cross-step hashes. Each point raised in review now has a concrete mechanism, an 
 - Every point has a named test, including real-process-kill restart tests that also run on Windows.
 
 **Review outcome:** v3 was approved, including **D17(a)** (§0.2), which is the only approved Phase 0 change and
-is implemented in M2a. **M1 is implemented** (`PHASE2_M1.md`). Work stops after each milestone for external
-review; M2a has not started. D9 / §7 stays **PENDING INPUT** until the ZIP is provided.
+is implemented in M2a. **M1 is implemented** (`PHASE2_M1.md`). **M2a is implemented** (`PHASE2_M2A.md`). Work
+stops after each milestone for external review; M2b has not started. D9 / §7 stays **PENDING INPUT** until the ZIP is provided.
 
 ---
 

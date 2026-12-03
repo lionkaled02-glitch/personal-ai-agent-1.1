@@ -15,6 +15,14 @@ output verification is a later phase.
 
 Approval-denied steps end the task as CANCELLED (a user-initiated stop),
 while tool failures end it as FAILED.
+
+Cooperative cancellation (Phase 2 / M2a, PHASE2_ARCHITECTURE.md §3.4): when a
+:class:`~agent_core.cancellation.CancellationToken` is installed on the
+running thread and set, the executor stops at its next check point (before
+each step, and after approval but before the tool starts). Unstarted steps
+become CANCELLED and the task becomes CANCELLED with
+``reason="cancel_requested"``. A tool that already started is never
+interrupted. Without a token in scope (plain tasks) every check is a no-op.
 """
 
 from __future__ import annotations
@@ -23,6 +31,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Protocol
 
+from .cancellation import CancellationToken, active_cancellation
 from .errors import (
     PermissionDeniedError,
     TaskStateError,
@@ -110,6 +119,18 @@ class Executor:
         for step in task.steps:
             if step.status is StepStatus.COMPLETED:
                 continue
+            # Cancellation check point: before the step is picked up. No event
+            # is emitted for this step, because it was never requested.
+            token = active_cancellation()
+            if token is not None:
+                self._cancel_for_token(
+                    task,
+                    step,
+                    token,
+                    step_requested=False,
+                    redact_sensitive_events=redact_sensitive_events,
+                )
+                return task
             if not self._run_step(
                 task,
                 step,
@@ -205,6 +226,19 @@ class Executor:
                 )
             )
             if not approved:
+                # D18: a denial caused by a cancel request (the token was set
+                # before the broker released the wait) is recorded as
+                # cancel_requested, not as a user denial. Without a token
+                # (plain tasks) this branch is unchanged.
+                token = active_cancellation()
+                if token is not None:
+                    return self._cancel_for_token(
+                        task,
+                        step,
+                        token,
+                        step_requested=True,
+                        redact_sensitive_events=redact_sensitive_events,
+                    )
                 step.transition(StepStatus.CANCELLED)
                 self._checkpoint_task(task)
                 self._emit_tool_denied(task, step, "approval_denied")
@@ -214,6 +248,19 @@ class Executor:
                     f"approval denied for tool {step.tool_name!r}",
                     redact_sensitive_events=redact_sensitive_events,
                 )
+
+        # Cancellation check point: after approval (or for an allowed tool)
+        # and before the tool starts. An approved tool never runs after a
+        # cancel request.
+        token = active_cancellation()
+        if token is not None:
+            return self._cancel_for_token(
+                task,
+                step,
+                token,
+                step_requested=True,
+                redact_sensitive_events=redact_sensitive_events,
+            )
 
         step.transition(StepStatus.RUNNING)
         invocation = ToolInvocation(
@@ -280,6 +327,38 @@ class Executor:
             data={"tool_name": step.tool_name, "reason": reason},
         )
 
+    def _cancel_for_token(
+        self,
+        task: Task,
+        step: TaskStep,
+        token: CancellationToken,
+        *,
+        step_requested: bool,
+        redact_sensitive_events: bool,
+    ) -> bool:
+        """Stop the task cooperatively because its cancellation token is set.
+
+        The current step and every other unstarted step become CANCELLED
+        (PENDING→CANCELLED is legal). ``TOOL_DENIED{cancel_requested}`` is
+        emitted only if the step was already requested (``TOOL_REQUESTED``).
+        """
+        if step.status is StepStatus.PENDING:
+            step.transition(StepStatus.CANCELLED)
+        for other in task.steps:
+            if other is not step and other.status is StepStatus.PENDING:
+                other.transition(StepStatus.CANCELLED)
+        self._checkpoint_task(task)
+        if step_requested:
+            self._emit_tool_denied(task, step, "cancel_requested")
+        cancel_reason = token.reason or "cancelled"
+        return self._cancel_task(
+            task,
+            step,
+            f"task cancelled: {cancel_reason}",
+            redact_sensitive_events=redact_sensitive_events,
+            cancel_reason=cancel_reason,
+        )
+
     def _cancel_task(
         self,
         task: Task,
@@ -287,17 +366,23 @@ class Executor:
         reason: str,
         *,
         redact_sensitive_events: bool,
+        cancel_reason: str | None = None,
     ) -> bool:
         task.error = reason
         task.transition(TaskState.CANCELLED, now=self._clock())
         self._checkpoint_task(task)
-        self._events.emit(
-            EventType.TASK_CANCELLED,
-            task_id=task.id,
-            data={"error_code": "task_cancelled", "tool_name": step.tool_name}
+        data: dict[str, object] = (
+            {"error_code": "task_cancelled", "tool_name": step.tool_name}
             if redact_sensitive_events
-            else {"error": reason, "tool_name": step.tool_name},
+            else {"error": reason, "tool_name": step.tool_name}
         )
+        if cancel_reason is not None:
+            # Token-driven cancellation only (missions/subtasks). Plain-task
+            # TASK_CANCELLED payloads are unchanged.
+            data["error_code"] = "task_cancelled"
+            data["reason"] = "cancel_requested"
+            data["cancel_reason"] = cancel_reason
+        self._events.emit(EventType.TASK_CANCELLED, task_id=task.id, data=data)
         return False
 
     def _fail_task(

@@ -1,18 +1,51 @@
-"""Bounded asynchronous task manager around the synchronous Agent core."""
+"""Bounded asynchronous task manager around the synchronous Agent core.
+
+Phase 2 / M2a control plane (PHASE2_ARCHITECTURE.md §3.4, §3.4.1):
+
+- Three pools with no wait cycle: the existing plain-task pool (unchanged),
+  a **mission pool** (``max_active_missions``, default 1, ≤2) and a
+  **subtask pool** (size 1 in M2). Mission threads may wait on subtask
+  futures; subtask threads never wait on mission threads.
+- A cancellation-token registry for missions and subtasks only (D11). A
+  child token is created with ``parent=mission_token`` and passed to the
+  worker as an **explicit argument**; the worker enters
+  ``cancellation_scope`` on its own thread. Plain workers enter
+  ``cancellation_scope(None)`` so reused threads are always clean.
+- ``submit_subtask`` registers a child atomically (checks, row + lineage in
+  one transaction, token, future) under one lock, so a cancel cannot slip
+  in between.
+- ``cancel`` is lineage-aware. Plain tasks keep the Phase 0 behaviour
+  exactly; a mission cancel cascades to its children; a subtask cannot be
+  controlled directly (D13: the mission is the single point of control).
+
+There is no mission runner here: ``Orchestrator``/``submit_mission`` are M2b.
+"""
 
 from __future__ import annotations
 
 import builtins
+import uuid
 from collections.abc import Callable
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Executor, Future, ThreadPoolExecutor
 from contextlib import ExitStack, suppress
 from threading import Lock, RLock
 from typing import Any
 
 from ..agent import Agent
-from ..events import AgentEvent, EventType
+from ..cancellation import CancellationToken, cancellation_scope
+from ..events import AgentEvent, EventType, bounded_text, utc_now
 from ..tasks import StepStatus, Task, TaskState
-from .store import TaskStore
+from .store import LineageError, TaskLineage, TaskStore
+
+#: Mission-pool ceiling (``NOVA_MAX_ACTIVE_MISSIONS``: default 1, ≤2).
+MAX_ACTIVE_MISSIONS_LIMIT = 2
+#: Subtask-pool size in M2 (serial). M4 may raise it to ≤2.
+M2_PARALLEL_SUBTASKS = 1
+MISSION_CANCEL_REASON = "mission_cancelled"
+
+
+class MissionControlError(RuntimeError):
+    """A mission/subtask control-plane request was refused (nothing changed)."""
 
 
 class TaskManager:
@@ -22,15 +55,35 @@ class TaskManager:
         store: TaskStore,
         max_workers: int = 4,
         approval_broker: Any = None,
+        *,
+        max_active_missions: int = 1,
+        subtask_executor: Executor | None = None,
     ) -> None:
+        """Create the manager.
+
+        ``max_active_missions`` sizes the mission pool (clamped to 1..2).
+        ``subtask_executor`` replaces the default single-worker subtask pool;
+        it exists for tests that prove token propagation does not depend on
+        ContextVar inheritance (CX5). The manager does not shut down an
+        injected executor.
+        """
         self._agent_factory = agent_factory
         self.store = store
         self._approval_broker = approval_broker
         self._executor = ThreadPoolExecutor(
             max_workers=max(1, min(max_workers, 16)), thread_name_prefix="agent-task"
         )
+        self._mission_pool = ThreadPoolExecutor(
+            max_workers=max(1, min(max_active_missions, MAX_ACTIVE_MISSIONS_LIMIT)),
+            thread_name_prefix="agent-mission",
+        )
+        self._owns_subtask_pool = subtask_executor is None
+        self._subtask_pool: Executor = subtask_executor or ThreadPoolExecutor(
+            max_workers=M2_PARALLEL_SUBTASKS, thread_name_prefix="agent-subtask"
+        )
         self._lock = RLock()
-        self._futures: dict[str, Future[Task]] = {}
+        self._futures: dict[str, Future[Any]] = {}
+        self._tokens: dict[str, CancellationToken] = {}
         self._resource_locks: dict[str, Lock] = {}
         self._closed = False
 
@@ -65,7 +118,10 @@ class TaskManager:
         return placeholder.id
 
     def _run(self, agent: Agent, request: str, task_id: str) -> Task:
-        task = agent.run(request, task_id=task_id)
+        # Plain tasks carry no token (D11). The explicit None scope keeps a
+        # reused pool thread clean regardless of any context inheritance.
+        with cancellation_scope(None):
+            task = agent.run(request, task_id=task_id)
         self.store.save(task)
         return task
 
@@ -137,6 +193,10 @@ class TaskManager:
         with self._lock:
             if task_id in self._futures and not self._futures[task_id].done():
                 return False
+        if self.store.lineage(task_id) is not None:
+            # Missions are resumed by the orchestrator (M2b) and subtasks only
+            # through their mission (D13); never through the plain path.
+            return False
         task = self.store.get(task_id)
         if task is None or task.state.value != "PAUSED":
             return False
@@ -151,7 +211,8 @@ class TaskManager:
 
     def _resume(self, agent: Agent, task: Task) -> Task:
         try:
-            result = agent.resume(task)
+            with cancellation_scope(None):
+                result = agent.resume(task)
         except Exception as exc:
             # A resume failure must never vanish inside a fire-and-forget
             # future: the API already reported success, so the durable task
@@ -182,7 +243,16 @@ class TaskManager:
         - A persisted non-terminal task with no active in-process future
           (paused after a restart, or a placeholder that never started) is
           cancelled directly in the store — nothing is executing it here.
+
+        Phase 2 (lineage-aware): a mission id cancels the mission and its
+        children (:meth:`_cancel_mission`); a subtask id is refused (D13).
+        Plain tasks (no lineage row) follow the Phase 0 rules above exactly.
         """
+        with self._lock:
+            token = self._tokens.get(task_id)
+        if token is not None:
+            # In-process mission (root token) or subtask (parent-linked token).
+            return self._cancel_mission(task_id) if token.parent is None else False
         with self._lock:
             future = self._futures.get(task_id)
             active = future is not None and not future.done()
@@ -202,6 +272,10 @@ class TaskManager:
                 self.store.save(task)
             return True
         if not active:
+            lineage = self.store.lineage(task_id)
+            if lineage is not None:
+                # Persisted mission (e.g. PAUSED after a restart) or subtask.
+                return self._cancel_mission(task_id) if lineage.kind == "mission" else False
             return self._cancel_persisted(task_id)
         return False
 
@@ -218,6 +292,243 @@ class TaskManager:
         task.error = "task cancelled"
         self.store.save(task)
         return True
+
+    # ------------------------------------------------------------------
+    # Missions and subtasks (Phase 2 / M2a control plane)
+    # ------------------------------------------------------------------
+
+    def register_mission(self, request: str) -> str:
+        """Persist a mission row + ``lineage(kind='mission')`` and its token.
+
+        Control-plane registration only: nothing is planned or run. M2b's
+        ``submit_mission`` builds on this and adds the orchestrator.
+        """
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("task manager is shut down")
+            placeholder = Task.create(request, now=utc_now())
+            self.store.create_mission(placeholder)
+            self._tokens[placeholder.id] = CancellationToken()
+        return placeholder.id
+
+    def cancellation_token(self, task_id: str) -> CancellationToken | None:
+        """The registered token of an in-process mission or subtask."""
+        with self._lock:
+            return self._tokens.get(task_id)
+
+    def submit_subtask(
+        self,
+        mission_id: str,
+        *,
+        subtask_id: str,
+        capability: str,
+        objective: str,
+        depends_on: tuple[str, ...] = (),
+        attempt: int = 1,
+        plan_revision: int = 1,
+        agent_factory: Callable[[], Any] | None = None,
+    ) -> str:
+        """Register and start one child of an in-process mission (§3.4).
+
+        Under one lock: refuse if the manager is closed, the mission has no
+        token here, the mission token is set, or the parent is not a live
+        mission; then insert the child row + lineage in one transaction,
+        create the parent-linked child token and submit the future. Returns
+        the child task id. Raises :class:`MissionControlError` or
+        :class:`~agent_core.task_manager.store.LineageError` with nothing
+        registered.
+        """
+        agent = (agent_factory or self._agent_factory)()
+        with self._lock:
+            if self._closed:
+                raise MissionControlError("task manager is shut down")
+            mission_token = self._tokens.get(mission_id)
+            if mission_token is None:
+                raise MissionControlError("mission is not active in this process")
+            if mission_token.is_set():
+                raise MissionControlError("mission is cancelled")
+            parent = self.store.lineage(mission_id)
+            if parent is None or parent.kind != "mission":
+                raise MissionControlError("parent is not a mission")
+            placeholder = Task.create(objective, now=agent.clock())
+            lineage = TaskLineage.for_subtask(
+                task_id=placeholder.id,
+                mission_id=mission_id,
+                subtask_id=subtask_id,
+                capability=capability,
+                created_at=placeholder.created_at.isoformat(),
+                depends_on=tuple(depends_on),
+                attempt=attempt,
+                plan_revision=plan_revision,
+            )
+            # One transaction; also re-checks that the mission is not terminal
+            # and rejects a duplicate (mission, subtask, attempt).
+            self.store.create_subtask(placeholder, lineage)
+            child_token = CancellationToken(parent=mission_token)
+            self._tokens[placeholder.id] = child_token
+            agent.events.subscribe(self._persist_event)
+            future = self._subtask_pool.submit(
+                self._run_subtask, agent, objective, placeholder.id, mission_id, child_token
+            )
+            self._futures[placeholder.id] = future
+        return placeholder.id
+
+    def _run_subtask(
+        self,
+        agent: Agent,
+        request: str,
+        task_id: str,
+        mission_id: str,
+        token: CancellationToken,
+    ) -> Task | None:
+        """Runs ON the subtask-pool thread; the token arrives as an argument."""
+        task: Task | None = None
+        try:
+            with cancellation_scope(token):
+                task = agent.run(request, task_id=task_id)
+            self.store.save(task)
+            return task
+        except Exception as exc:
+            # Never leave a child non-terminal behind a dead future: the
+            # mission cannot become terminal while a child looks alive.
+            self._record_subtask_failure(agent, task_id, exc)
+            return None
+        finally:
+            self._maybe_finalize_mission(mission_id, finished_task_id=task_id)
+
+    def _record_subtask_failure(self, agent: Agent, task_id: str, exc: Exception) -> None:
+        error = bounded_text(f"subtask failed: {type(exc).__name__}", 200)
+        with suppress(Exception):
+            stored = self.store.get(task_id)
+            if stored is not None and not stored.is_terminal():
+                stored.error = error
+                if stored.can_transition(TaskState.FAILED):
+                    stored.transition(TaskState.FAILED, now=utc_now())
+                else:
+                    stored.transition(TaskState.CANCELLED, now=utc_now())
+                self.store.save(stored)
+        with suppress(Exception):
+            agent.events.emit(EventType.TASK_FAILED, task_id=task_id, data={"error": error})
+
+    def _submit_mission_job(self, mission_id: str, job: Callable[[CancellationToken], Any]) -> None:
+        """Run a mission-level job on the mission pool inside the mission scope.
+
+        Plumbing for M2b's orchestrator (``Orchestrator.run/resume``); the
+        mission token is passed explicitly and scoped on the mission thread.
+        """
+        with self._lock:
+            if self._closed:
+                raise MissionControlError("task manager is shut down")
+            token = self._tokens.get(mission_id)
+            if token is None:
+                raise MissionControlError("mission is not active in this process")
+            existing = self._futures.get(mission_id)
+            if existing is not None and not existing.done():
+                raise MissionControlError("mission is already running")
+            self._futures[mission_id] = self._mission_pool.submit(
+                self._run_mission, job, mission_id, token
+            )
+
+    def _run_mission(
+        self, job: Callable[[CancellationToken], Any], mission_id: str, token: CancellationToken
+    ) -> Any:
+        """Runs ON the mission-pool thread."""
+        try:
+            with cancellation_scope(token):
+                return job(token)
+        finally:
+            self._maybe_finalize_mission(mission_id, finished_task_id=mission_id)
+
+    def _cancel_mission(self, mission_id: str) -> bool:
+        """Lineage-aware mission cancel (§3.4 "Mission cancel")."""
+        with self._lock:
+            mission = self.store.get(mission_id)
+            if mission is None or mission.is_terminal():
+                return False
+            mission_token = self._tokens.get(mission_id)
+            if mission_token is None:
+                # Not active in this process (e.g. PAUSED after a restart):
+                # cascade in the store. No worker is started.
+                for child in self.store.children(mission_id):
+                    self._cancel_persisted(child.task_id)
+                return self._cancel_persisted(mission_id)
+            # Every child observes this immediately through its parent link.
+            mission_token.set(MISSION_CANCEL_REASON)
+            for child in self.store.children(mission_id):
+                child_token = self._tokens.get(child.task_id)
+                if child_token is not None:
+                    # Must precede broker.cancel_task (D18 audit trail).
+                    child_token.set(MISSION_CANCEL_REASON)
+                future = self._futures.get(child.task_id)
+                if future is not None and not future.done():
+                    if self._approval_broker is not None:
+                        self._approval_broker.cancel_task(child.task_id)
+                    if future.cancel():
+                        self._mark_cancelled_before_execution(child.task_id)
+                else:
+                    self._cancel_persisted(child.task_id)
+        self._maybe_finalize_mission(mission_id)
+        return True
+
+    def _mark_cancelled_before_execution(self, task_id: str) -> None:
+        task = self.store.get(task_id)
+        if task is not None and not task.is_terminal():
+            task.transition(TaskState.CANCELLED, now=task.updated_at)
+            task.error = "task cancelled before execution"
+            self.store.save(task)
+
+    def _maybe_finalize_mission(self, mission_id: str, finished_task_id: str | None = None) -> None:
+        """Mark a cancelled mission CANCELLED once nothing can still act for it.
+
+        The mission never becomes terminal while a child (or its mission job)
+        is still running. ``finished_task_id`` is the worker that is calling
+        this from its own ``finally`` block.
+        """
+        with self._lock:
+            token = self._tokens.get(mission_id)
+            if token is None or not token.is_set():
+                return
+            children = self.store.children(mission_id)
+            for task_id in (mission_id, *(child.task_id for child in children)):
+                if task_id == finished_task_id:
+                    continue
+                future = self._futures.get(task_id)
+                if future is not None and not future.done():
+                    return
+            for child in children:
+                self._cancel_persisted(child.task_id)
+            mission = self.store.get(mission_id)
+            if mission is not None and not mission.is_terminal():
+                reason = token.reason or MISSION_CANCEL_REASON
+                for step in mission.steps:
+                    if step.status is StepStatus.PENDING:
+                        step.transition(StepStatus.CANCELLED)
+                        step.error = reason
+                mission.transition(TaskState.CANCELLED, now=utc_now())
+                mission.error = f"mission cancelled: {reason}"
+                self.store.save(mission)
+                self.store.append_event(
+                    AgentEvent(
+                        type=EventType.TASK_CANCELLED,
+                        task_id=mission_id,
+                        event_id=str(uuid.uuid4()),
+                        timestamp=utc_now(),
+                        data={
+                            "error_code": "task_cancelled",
+                            "reason": "cancel_requested",
+                            "cancel_reason": reason,
+                        },
+                    ).to_dict()
+                )
+            for child in children:
+                self._tokens.pop(child.task_id, None)
+            self._tokens.pop(mission_id, None)
+
+    def lineage(self, task_id: str) -> TaskLineage | None:
+        return self.store.lineage(task_id)
+
+    def children(self, mission_id: str) -> builtins.list[TaskLineage]:
+        return self.store.children(mission_id)
 
     def active(self, task_id: str) -> bool:
         with self._lock:
@@ -241,3 +552,9 @@ class TaskManager:
                 return
             self._closed = True
         self._executor.shutdown(wait=wait, cancel_futures=False)
+        self._mission_pool.shutdown(wait=wait, cancel_futures=False)
+        if self._owns_subtask_pool:
+            self._subtask_pool.shutdown(wait=wait, cancel_futures=False)
+
+
+__all__ = ["LineageError", "MissionControlError", "TaskManager"]

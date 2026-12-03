@@ -20,6 +20,7 @@ from typing import Literal
 
 from .browser import BrowserLimits, BrowserProvider, BrowserRuntime, register_browser_tools
 from .builtin_tools import register_default_tools
+from .cancellation import CancellationToken, active_cancellation
 from .coding import CodingLimits, register_coding_tools
 from .computer import ComputerLimits, ComputerProvider, ComputerRuntime
 from .computer_tools import register_computer_tools
@@ -41,7 +42,7 @@ from .providers.factory import build_gateway
 from .providers.gateway import ModelGateway
 from .providers.mock import MockModelProvider
 from .rag.context import Context, ContextBuilder, ContextRequest
-from .tasks import Task, TaskState, TaskStep
+from .tasks import StepStatus, Task, TaskState, TaskStep
 from .tools import ToolRegistry
 from .vision.limits import VisionLimits
 from .vision.runtime import VisionRuntime
@@ -324,6 +325,12 @@ class Agent:
         self._events.emit(EventType.TASK_CREATED, task_id=task.id, data=created_data)
 
         task.transition(TaskState.PLANNING, now=now)
+        # Cooperative cancellation (Phase 2 / M2a): a no-op unless a set token
+        # is in scope (missions/subtasks only). Checked before the model call
+        # and again after planning returns; PLANNING→CANCELLED is legal.
+        token = active_cancellation()
+        if token is not None:
+            return self._cancel_before_execution(task, token, input_channel=input_channel)
         available_tools = self._registry.list_tools()
         context_text: str | None = None
         try:
@@ -385,7 +392,37 @@ class Agent:
                 ],
             },
         )
+        token = active_cancellation()
+        if token is not None:
+            return self._cancel_before_execution(task, token, input_channel=input_channel)
         return self._executor.execute(
             task,
             redact_sensitive_events=input_channel == "voice",
         )
+
+    def _cancel_before_execution(
+        self,
+        task: Task,
+        token: CancellationToken,
+        *,
+        input_channel: Literal["text", "voice"],
+    ) -> Task:
+        """PLANNING→CANCELLED because the task's cancellation token is set.
+
+        No step was started: every planned step becomes CANCELLED.
+        """
+        cancel_reason = token.reason or "cancelled"
+        for step in task.steps:
+            if step.status is StepStatus.PENDING:
+                step.transition(StepStatus.CANCELLED)
+        task.error = f"task cancelled: {cancel_reason}"
+        task.transition(TaskState.CANCELLED, now=self._clock())
+        data: dict[str, object] = {
+            "error_code": "task_cancelled",
+            "reason": "cancel_requested",
+            "cancel_reason": cancel_reason,
+        }
+        if input_channel != "voice":
+            data["error"] = task.error
+        self._events.emit(EventType.TASK_CANCELLED, task_id=task.id, data=data)
+        return task
