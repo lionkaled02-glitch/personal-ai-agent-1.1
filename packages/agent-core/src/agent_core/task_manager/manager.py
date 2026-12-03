@@ -46,6 +46,11 @@ MAX_ACTIVE_MISSIONS_LIMIT = 2
 #: Subtask-pool size in M2 (serial). M4 may raise it to ≤2.
 M2_PARALLEL_SUBTASKS = 1
 MISSION_CANCEL_REASON = "mission_cancelled"
+#: ``TASK_CANCELLED.data.reason`` (and ``error_code``) when an internal worker
+#: failure had to end a child through CANCELLED because FAILED is not a legal
+#: transition from its state (CREATED, PAUSED, WAITING_FOR_USER). Distinct
+#: from a requested cancellation (``reason == "cancel_requested"``).
+WORKER_FAILURE_REASON = "worker_failure"
 
 
 class TerminalPersistenceError(RuntimeError):
@@ -420,8 +425,13 @@ class TaskManager:
     def _record_subtask_failure(self, agent: Agent, task_id: str, exc: Exception) -> None:
         """Make a crashed child terminal (fail closed; see ``_save_with_event``).
 
-        - row present, non-terminal → FAILED (CANCELLED where FAILED is not a
-          legal transition) + ``TASK_FAILED``, one transaction, then publish;
+        - row present, non-terminal, FAILED legal (PLANNING/RUNNING/VERIFYING)
+          → FAILED + ``TASK_FAILED{error}``;
+        - row present, non-terminal, FAILED **not** legal (CREATED, PAUSED,
+          WAITING_FOR_USER; the transition map is not widened) → CANCELLED +
+          ``TASK_CANCELLED{error, error_code/reason: "worker_failure"}``, so
+          the terminal event always agrees with the persisted state;
+          either way task + event commit in one transaction, then publish;
         - row already terminal → nothing: its terminal events were committed
           with its terminal checkpoint; a second terminal event would
           contradict them;
@@ -443,15 +453,22 @@ class TaskManager:
             ) from read_exc
         if stored is not None and stored.is_terminal():
             return
+        event_type = EventType.TASK_FAILED
+        data: dict[str, Any] = {"error": error}
         if stored is not None:
             stored.error = error
             if stored.can_transition(TaskState.FAILED):
                 stored.transition(TaskState.FAILED, now=utc_now())
             else:
                 stored.transition(TaskState.CANCELLED, now=utc_now())
-        self._save_with_event(
-            agent, stored, EventType.TASK_FAILED, {"error": error}, task_id=task_id
-        )
+                event_type = EventType.TASK_CANCELLED
+                data = {
+                    "error": error,
+                    "error_code": WORKER_FAILURE_REASON,
+                    "reason": WORKER_FAILURE_REASON,
+                }
+        # Absent row: unchanged event-only TASK_FAILED{error}.
+        self._save_with_event(agent, stored, event_type, data, task_id=task_id)
 
     def _save_with_event(
         self,

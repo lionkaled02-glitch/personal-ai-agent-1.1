@@ -646,8 +646,9 @@ def test_store_save_events_is_idempotent_and_validated(tmp_path: Path) -> None:
 
 class _ResumeFailsAgent:
     """Real EventBus; resume() fails after reaching RUNNING. With ``crash``,
-    the process dies while TASK_FAILED is being dispatched (the crash handler
-    is subscribed before the manager's persister)."""
+    the process dies while the terminal event (TASK_FAILED, or TASK_CANCELLED
+    for a CREATED subtask) is being dispatched (the crash handler is
+    subscribed before the manager's persister)."""
 
     def __init__(self, *, crash: bool) -> None:
         self.events = EventBus()
@@ -657,7 +658,7 @@ class _ResumeFailsAgent:
 
     @staticmethod
     def _die_on_failure(event: AgentEvent) -> None:
-        if event.type is EventType.TASK_FAILED:
+        if event.type in (EventType.TASK_FAILED, EventType.TASK_CANCELLED):
             raise _SimulatedCrash
 
     def resume(self, task: Task) -> Task:
@@ -697,7 +698,7 @@ def test_manager_resume_failure_persists_task_failed_atomically(
 
 
 @pytest.mark.parametrize("crash", [False, True])
-def test_manager_subtask_failure_persists_task_failed_atomically(
+def test_manager_subtask_failure_persists_terminal_event_atomically(
     tmp_path: Path, crash: bool
 ) -> None:
     path = tmp_path / "tasks.sqlite3"
@@ -715,8 +716,13 @@ def test_manager_subtask_failure_persists_task_failed_atomically(
     manager.shutdown(wait=True)
     restarted = TaskStore(path)
     child = restarted.get(child_id)
-    assert child is not None and child.is_terminal()
-    assert event_types(restarted, child_id) == ["TASK_FAILED"]
+    # The child failed while still CREATED (CREATED→FAILED is illegal): it is
+    # CANCELLED, and its single terminal event agrees (M2a final correction).
+    assert child is not None and child.state is TaskState.CANCELLED
+    assert child.error == "subtask failed: RuntimeError"
+    stored = restarted.events(child_id, limit=10)
+    assert [e["type"] for e in stored] == ["TASK_CANCELLED"]
+    assert stored[0]["data"]["reason"] == "worker_failure"
     _assert_event_log_sound(restarted, child_id)
 
 

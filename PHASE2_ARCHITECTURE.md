@@ -662,6 +662,10 @@ same database's `events` table, filtered by `task_id`, then by `step_id` in the 
   committed. If that save fails, nothing is published and the worker raises `TerminalPersistenceError` (logged).
   A task that is already terminal never receives a second terminal event. A genuinely absent row is an explicit
   event-only case.
+- **Crashed child (`PHASE2_M2A.md` §10):** the terminal event follows the persisted state. FAILED is persisted
+  with `TASK_FAILED{error}`. Where FAILED is not a legal transition (CREATED, PAUSED, WAITING_FOR_USER), CANCELLED
+  is persisted with `TASK_CANCELLED{error, error_code/reason: "worker_failure"}`, which is distinct from a
+  requested cancellation (`cancel_requested`). The transition map is unchanged.
 - **Event ordering contract (§9.3):** `TaskStore.events` returns durable insertion order (SQLite `rowid` =
   commit order; writes are serialized), independent of timestamps. `after_event_id` is resolved to its rowid on
   every call and returns strictly later events, so pagination and the WebSocket re-drain never duplicate or skip.

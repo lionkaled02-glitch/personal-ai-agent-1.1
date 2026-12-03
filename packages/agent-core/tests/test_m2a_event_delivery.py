@@ -49,16 +49,20 @@ _MANAGER_LOG = "agent_core.task_manager"
 
 class _FailingAtomicStore(TaskStore):
     """``save`` raises (simulated I/O error) when asked to commit one of
-    ``fail_types`` together with the task. Nothing is written."""
+    ``fail_types`` together with the task (restricted to ``fail_ids`` when
+    that is non-empty). Nothing is written."""
 
     def __init__(self, path: Path, fail_types: frozenset[str] = frozenset({"TASK_FAILED"})) -> None:
         super().__init__(path)
         self.fail_types = fail_types
+        self.fail_ids: set[str] = set()
         self.failed_saves = 0
         self.broken_reads: set[str] = set()
 
     def save(self, task: Task, *, events: Sequence[Mapping[str, Any]] = ()) -> None:
-        if any(event["type"] in self.fail_types for event in events):
+        if (not self.fail_ids or task.id in self.fail_ids) and any(
+            event["type"] in self.fail_types for event in events
+        ):
             self.failed_saves += 1
             raise sqlite3.OperationalError("disk I/O error (simulated)")
         super().save(task, events=events)
@@ -176,19 +180,25 @@ def test_resume_failure_with_failing_atomic_save_publishes_nothing(
 def test_subtask_failure_with_failing_atomic_save_publishes_nothing_and_stays_cancellable(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    store = _FailingAtomicStore(tmp_path / "tasks.sqlite3")
+    # The CREATED child's terminal event is TASK_CANCELLED{worker_failure};
+    # fail any terminal save of the child only (the mission must still finalize).
+    store = _FailingAtomicStore(tmp_path / "tasks.sqlite3", frozenset(TERMINAL))
     manager = TaskManager(lambda: None, store, max_workers=1)
-    agent = _RunFails()
+    gate = threading.Event()
+    agent = _RunFails(gate=gate)
     try:
         with caplog.at_level(logging.ERROR, logger=_MANAGER_LOG):
             mission_id, child_id = _submit_failing_child(manager, agent)
+            store.fail_ids.add(child_id)
+            gate.set()
             wait_until(lambda: not manager.active(child_id))
         assert store.failed_saves == 1
         assert _types(agent.published) == []
         assert event_types(store, child_id) == []
         child = store.get(child_id)
         assert child is not None and not child.is_terminal() and child.error is None
-        assert "TASK_FAILED not published" in caplog.text
+        assert "TASK_CANCELLED not published" in caplog.text
+        store.fail_types = frozenset()  # storage healthy again
         # Cleanup stays available: the mission cancel cascade ends the child.
         assert manager.cancel(mission_id) is True
         assert wait_terminal(store, child_id).state is TaskState.CANCELLED
@@ -433,3 +443,113 @@ def test_pagination_with_identical_timestamps_never_skips_or_duplicates(tmp_path
     # Other tasks never leak into the page or the cursor.
     _seed(store, "other", 3)
     assert [e["event_id"] for e in store.events("t", limit=1000)] == expected
+
+
+# ---------------------------------------------------------------------------
+# 4. M2a final correction: a crashed child's terminal event matches its state
+# ---------------------------------------------------------------------------
+
+_PATHS: dict[str, tuple[TaskState, ...]] = {
+    # FAILED is not a legal transition from these → CANCELLED{worker_failure}
+    "CREATED": (),
+    "PAUSED": (TaskState.PLANNING, TaskState.RUNNING, TaskState.PAUSED),
+    "WAITING_FOR_USER": (TaskState.PLANNING, TaskState.RUNNING, TaskState.WAITING_FOR_USER),
+    # FAILED is legal from these → FAILED (unchanged payload)
+    "PLANNING": (TaskState.PLANNING,),
+    "RUNNING": (TaskState.PLANNING, TaskState.RUNNING),
+    "VERIFYING": (TaskState.PLANNING, TaskState.RUNNING, TaskState.VERIFYING),
+}
+_ERROR = "subtask failed: RuntimeError"
+_WORKER_FAILURE_DATA = {"error": _ERROR, "error_code": "worker_failure", "reason": "worker_failure"}
+
+
+def _task_in(name: str) -> Task:
+    task = Task.create("r", now=utc_now())
+    for state in _PATHS[name]:
+        task.transition(state, now=utc_now())
+    return task
+
+
+def _advance_to(store: TaskStore, path: tuple[TaskState, ...]) -> Callable[[str], None]:
+    """``before_raise`` hook: move the durable child row along legal transitions."""
+
+    def advance(task_id: str) -> None:
+        task = store.get(task_id)
+        assert task is not None and task.state is TaskState.CREATED
+        for state in path:
+            task.transition(state, now=utc_now())
+        store.save(task)
+
+    return advance
+
+
+#: Legal targets per starting state, read from the real transition map.
+_ALLOWED = {name: {to for to in TaskState if _task_in(name).can_transition(to)} for name in _PATHS}
+
+
+@pytest.mark.parametrize("state", sorted(_PATHS))
+def test_subtask_failure_terminal_event_agrees_with_persisted_state(
+    tmp_path: Path, state: str
+) -> None:
+    path = tmp_path / "tasks.sqlite3"
+    store = TaskStore(path)
+    agent = _RunFails(before_raise=_advance_to(store, _PATHS[state]))
+    manager = TaskManager(lambda: None, store, max_workers=1)
+    try:
+        _, child_id = _submit_failing_child(manager, agent)
+        wait_until(lambda: not manager.active(child_id))
+    finally:
+        manager.shutdown(wait=True)
+
+    restarted = TaskStore(path)
+    child = restarted.get(child_id)
+    assert child is not None and child.is_terminal()
+    assert child.error == _ERROR  # original failure kept on the task
+    stored = restarted.events(child_id, limit=100)
+    terminal = [e for e in stored if e["type"] in TERMINAL]
+    assert len(terminal) == 1  # exactly one terminal event
+    assert len({e["event_id"] for e in stored}) == len(stored)
+    if TaskState.FAILED in _ALLOWED[state]:
+        assert child.state is TaskState.FAILED
+        assert terminal[0]["type"] == "TASK_FAILED"
+        assert terminal[0]["data"] == {"error": _ERROR}  # payload unchanged
+    else:
+        assert child.state is TaskState.CANCELLED
+        assert terminal[0]["type"] == "TASK_CANCELLED"
+        # Failure details + a stable reason, distinct from a requested cancel.
+        assert terminal[0]["data"] == _WORKER_FAILURE_DATA
+        assert terminal[0]["data"]["reason"] != "cancel_requested"
+    # Published once, after the commit, with the persisted id.
+    assert [(e.type.value, e.event_id) for e in agent.published] == [
+        (terminal[0]["type"], terminal[0]["event_id"])
+    ]
+
+
+@pytest.mark.parametrize("state", ["CREATED", "RUNNING"])
+def test_subtask_failure_persistence_failure_publishes_nothing_in_either_branch(
+    tmp_path: Path, state: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    store = _FailingAtomicStore(tmp_path / "tasks.sqlite3", frozenset(TERMINAL))
+    gate = threading.Event()
+    advance = _advance_to(store, _PATHS[state])
+
+    def advance_then_break(task_id: str) -> None:
+        advance(task_id)
+        store.fail_ids.add(task_id)  # only the child's terminal save fails
+
+    agent = _RunFails(gate=gate, before_raise=advance_then_break)
+    manager = TaskManager(lambda: None, store, max_workers=1)
+    try:
+        with caplog.at_level(logging.ERROR, logger=_MANAGER_LOG):
+            _, child_id = _submit_failing_child(manager, agent)
+            gate.set()
+            wait_until(lambda: not manager.active(child_id))
+    finally:
+        manager.shutdown(wait=True)
+    expected_event = "TASK_FAILED" if state == "RUNNING" else "TASK_CANCELLED"
+    assert store.failed_saves == 1
+    assert _types(agent.published) == []
+    assert event_types(store, child_id) == []
+    child = store.get(child_id)
+    assert child is not None and child.state.value == state and child.error is None
+    assert f"{expected_event} not published" in caplog.text

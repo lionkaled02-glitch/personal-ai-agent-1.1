@@ -1,6 +1,6 @@
 # NOVA AUTONOMOUS: Phase 2, Milestone M2a (Control Plane)
 
-**Status:** implemented; review corrections applied (§7, §8, §9) and waiting for review. **M2b has not started.**
+**Status:** implemented; review corrections applied (§7–§10) and waiting for review. **M2b has not started.**
 **Branch:** `arena/479d1605-personal-ai-agent-1-1`, base `140415c` (M1 accepted).
 **Spec followed:** `PHASE2_ARCHITECTURE.md` §3.4, §3.4.1, §4.3, §4.7, §4.8, §9.2, §9.3 (M2a row), D11, D13,
 D17(a), D18.
@@ -101,9 +101,9 @@ byte-identical.
 
 | Gate | M1 fix (`140415c`) | **M2a** |
 | --- | --- | --- |
-| pytest (`-o addopts="" -q`) | 1162 passed / 5 skipped | **1230 passed / 5 skipped** (after §7: **1248 / 5**; after §8: **1272 / 5**; after §9: **1289 / 5**) |
-| mypy strict | 0 issues / 214 files | **0 issues / 221 files** (after §7 and §8: **0 / 222**; after §9: **0 / 224**) |
-| ruff format --check | 240 files | **248 files formatted** (after §7 and §8: **249**; after §9: **251**) |
+| pytest (`-o addopts="" -q`) | 1162 passed / 5 skipped | **1230 passed / 5 skipped** (after §7: **1248 / 5**; after §8: **1272 / 5**; after §9: **1289 / 5**; after §10: **1297 / 5**) |
+| mypy strict | 0 issues / 214 files | **0 issues / 221 files** (after §7 and §8: **0 / 222**; after §9 and §10: **0 / 224**) |
+| ruff format --check | 240 files | **248 files formatted** (after §7 and §8: **249**; after §9 and §10: **251**) |
 | ruff check | clean | **clean** |
 | `git diff --quiet -- data` | clean | **clean** (sha256 of all 3 DBs verified after the full run) |
 | stress: 8 control-plane/recovery files × 25 runs | – | **0 failures** (85 tests per run) |
@@ -435,12 +435,74 @@ ending `TOOL_DENIED → TASK_CANCELLED`, stream in insertion order exactly once 
 ### 9.5 Deferred and observations
 
 - **Deferred to M2b:** live in-process publish of mission events (§9.2).
-- **Observation, M2a-owned, not changed (event types and payloads are frozen for this review):** a crashed
-  child whose row is still CREATED (CREATED→FAILED is illegal) becomes CANCELLED but carries `TASK_FAILED`. M2b's
-  reconcile reads child *state*, not this event. Aligning the event type is proposed for M2b.
+- **Observation (resolved in §10):** a crashed child whose row was still CREATED (CREATED→FAILED is illegal)
+  became CANCELLED but carried `TASK_FAILED`.
 - **Retained constraints:** the VERIFYING-recovery gap (§7) and the M2b handling of superseded CANCELLED mission
   steps (§7) are unchanged.
 
 **Gates after correction #3:** pytest **1289 passed / 5 skipped** (1272 + 17); mypy strict **0 issues / 224
 files**; ruff format **251 files** clean; ruff check clean; `data/*.sqlite3` byte-identical. Stress: 10
 control-plane/recovery files × 25 runs → **0 failures** (142 tests per run).
+
+## 10. Final correction: a crashed child's terminal event matches its state
+
+**Finding (review of `9f75d9d`):** `TaskManager._record_subtask_failure` moved a non-terminal child to FAILED, or
+to CANCELLED where FAILED is not a legal transition, and then always emitted `TASK_FAILED`. A child that failed
+while still CREATED was therefore persisted as CANCELLED with a `TASK_FAILED` terminal event.
+
+**Correction (`manager.py`, only this method plus one constant):** the transition map is unchanged, and the event
+now follows the persisted state.
+
+| Child state when the worker fails | Persisted | Terminal event (one) | Data |
+| --- | --- | --- | --- |
+| PLANNING, RUNNING, VERIFYING (FAILED legal) | FAILED, `error = "subtask failed: <ExcType>"` | `TASK_FAILED` | `{"error": …}` (unchanged) |
+| CREATED, PAUSED, WAITING_FOR_USER (FAILED illegal) | CANCELLED, same `error` | **`TASK_CANCELLED`** | `{"error": …, "error_code": "worker_failure", "reason": "worker_failure"}` |
+| already terminal | unchanged | none (its own terminal event is already committed) | — |
+| row absent | nothing | `TASK_FAILED`, event-only (unchanged) | `{"error": …}` |
+
+- **Stable reason:** `WORKER_FAILURE_REASON = "worker_failure"` (module constant) is used for both `reason` and
+  `error_code`. It separates an internal worker failure that had to end through CANCELLED from a requested
+  cancellation (`reason: "cancel_requested"`, D18) and from plain-task cancel payloads.
+- **Kept unchanged:**
+  - task and event are committed in one transaction and published after the commit with the same id;
+  - a failed save publishes nothing and raises `TerminalPersistenceError` (§9.1);
+  - exactly one terminal event per task.
+- **Plain tasks are unaffected:** `_record_subtask_failure` runs only for subtasks, and the Phase 0 paths and
+  payloads did not change.
+
+**Tests:**
+- **New, in `tests/test_m2a_event_delivery.py` (+8):**
+  - `test_subtask_failure_terminal_event_agrees_with_persisted_state` ×6 covers each non-terminal starting state
+    (CREATED, PAUSED, WAITING_FOR_USER, PLANNING, RUNNING, VERIFYING). The row is moved there along legal
+    transitions before the worker fails. Legality is read from the real transition map. After a restart the test
+    checks:
+    - the state is FAILED or CANCELLED, as the map dictates;
+    - `task.error` is kept;
+    - there is exactly one terminal event, of the matching type, with the exact data above;
+    - there are no duplicate ids;
+    - the event was published exactly once, after the commit, with the persisted id.
+  - `test_subtask_failure_persistence_failure_publishes_nothing_in_either_branch` ×2 (CREATED → `TASK_CANCELLED`
+    branch, RUNNING → `TASK_FAILED` branch) makes the child's terminal save fail. Nothing is published, nothing is
+    stored, the row is unchanged with no error, and the failure is logged.
+- **Updated (expectations corrected, assertions tightened, nothing removed):**
+  - `test_m2a_checkpoint_consistency.py`: the test encoding the old mismatch is renamed to
+    `test_manager_subtask_failure_persists_terminal_event_atomically` ×2. It now asserts CANCELLED, the preserved
+    error, a single `TASK_CANCELLED{reason: worker_failure}`, and a clean event log. Its crash handler now fires on
+    either terminal event type, so the crash variant still crashes.
+  - `test_m2a_event_delivery.py::test_subtask_failure_with_failing_atomic_save_publishes_nothing_and_stays_cancellable`:
+    the injected save failure now targets the child's terminal save of either type. Before, it matched only
+    `TASK_FAILED` and would silently have stopped failing.
+
+**Mutation checks** (each reverted; source verified byte-identical), over the 65 tests in
+`test_m2a_event_delivery.py` and `test_m2a_checkpoint_consistency.py`:
+
+| Mutation | Fails |
+| --- | --- |
+| CANCELLED state with a `TASK_FAILED` event (the `9f75d9d` mismatch) | 7 |
+| worker failure labelled `reason: "cancel_requested"` | 5 |
+| failure detail (`error`) dropped from `TASK_CANCELLED` | 3 |
+| a second terminal event (`TASK_FAILED` after `TASK_CANCELLED`) | 4 |
+
+**Gates after the final correction:** pytest **1297 passed / 5 skipped** (1289 + 8); mypy strict **0 issues / 224
+files**; ruff format **251 files** clean; ruff check clean; `data/*.sqlite3` byte-identical. Stress: 10
+control-plane/recovery files × 25 runs → **0 failures** (150 tests per run).
