@@ -26,17 +26,25 @@ interrupted. Without a token in scope (plain tasks) every check is a no-op.
 
 Crash consistency (M2a review): every terminal path moves the step(s) and
 the task to their terminal states **in memory first** and then writes exactly
-**one** checkpoint, before emitting ``TOOL_DENIED`` / ``TASK_CANCELLED`` /
-``TASK_FAILED``. No checkpoint ever persists a non-terminal task together
-with a CANCELLED or FAILED step, so a crash at any point leaves either the
-previous consistent checkpoint or the terminal one.
+**one** checkpoint (:meth:`Executor.checkpoint_terminal`). No checkpoint ever
+persists a non-terminal task together with a CANCELLED or FAILED step.
+
+Terminal audit events (``TOOL_DENIED`` → ``TASK_CANCELLED``, ``TASK_FAILED``,
+``TASK_COMPLETED``) are built *before* that checkpoint and, when the
+checkpoint accepts ``events=`` (``TaskStore.save`` does), written in the
+**same** SQLite transaction as the terminal task. They are dispatched live
+afterwards with the same ids, so a persistence subscriber deduplicates them.
+A crash at any point therefore leaves either the previous consistent
+checkpoint (no terminal state, no terminal events) or the terminal task
+together with all of its terminal events, each exactly once.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable
+import inspect
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
-from typing import Protocol
+from typing import Any, Protocol
 
 from .cancellation import CancellationToken, active_cancellation
 from .errors import (
@@ -44,7 +52,7 @@ from .errors import (
     TaskStateError,
     ToolNotFoundError,
 )
-from .events import Clock, EventBus, EventType, utc_now
+from .events import AgentEvent, Clock, EventBus, EventType, utc_now
 from .permissions import (
     ApprovalRequest,
     PermissionDecision,
@@ -100,6 +108,11 @@ class Executor:
         # Auto-built from the same registry/events/clock when not supplied.
         self._runtime = runtime or ToolRuntime(registry=registry, events=events, clock=self._clock)
         self._checkpoint = checkpoint
+        # A checkpoint that accepts ``events=`` persists terminal events in
+        # the same transaction as the terminal task (TaskStore.save does).
+        self._atomic_checkpoint: Callable[..., Any] | None = (
+            checkpoint if checkpoint is not None and _accepts_events(checkpoint) else None
+        )
 
     @property
     def runtime(self) -> ToolRuntime:
@@ -155,24 +168,32 @@ class Executor:
         if verdict.ok:
             task.result = task.steps[-1].output if task.steps else None
             task.transition(TaskState.COMPLETED, now=self._clock())
-            self._checkpoint_task(task)
-            self._events.emit(
-                EventType.TASK_COMPLETED,
-                task_id=task.id,
-                data={"steps_completed": len(task.steps)}
-                if redact_sensitive_events
-                else {"result": task.result, "steps_completed": len(task.steps)},
+            self.checkpoint_terminal(
+                task,
+                [
+                    self._events.build(
+                        EventType.TASK_COMPLETED,
+                        task_id=task.id,
+                        data={"steps_completed": len(task.steps)}
+                        if redact_sensitive_events
+                        else {"result": task.result, "steps_completed": len(task.steps)},
+                    )
+                ],
             )
         else:
             task.error = "verification failed: " + "; ".join(verdict.errors)
             task.transition(TaskState.FAILED, now=self._clock())
-            self._checkpoint_task(task)
-            self._events.emit(
-                EventType.TASK_FAILED,
-                task_id=task.id,
-                data={"error": "agent task verification failed"}
-                if redact_sensitive_events
-                else {"error": task.error},
+            self.checkpoint_terminal(
+                task,
+                [
+                    self._events.build(
+                        EventType.TASK_FAILED,
+                        task_id=task.id,
+                        data={"error": "agent task verification failed"}
+                        if redact_sensitive_events
+                        else {"error": task.error},
+                    )
+                ],
             )
         return task
 
@@ -328,9 +349,28 @@ class Executor:
         if self._checkpoint is not None:
             self._checkpoint(task)
 
-    def _emit_tool_denied(self, task: Task, step: TaskStep, reason: str) -> None:
+    def checkpoint_terminal(self, task: Task, events: Sequence[AgentEvent]) -> None:
+        """Persist a terminal task with its terminal events, then dispatch them.
+
+        ``events`` were created with ``EventBus.build`` (ids and timestamps
+        fixed, nothing dispatched yet). With an events-aware checkpoint the
+        task row and the events are written in **one** transaction; then the
+        same events are published in order (a persistence subscriber ignores
+        the already-stored ids). With a plain checkpoint the task is saved
+        first and the events are published afterwards (pre-M2a behaviour).
+        """
+        if not task.is_terminal():
+            raise TaskStateError("checkpoint_terminal requires a terminal task")
+        if self._atomic_checkpoint is not None:
+            self._atomic_checkpoint(task, events=[event.to_dict() for event in events])
+        else:
+            self._checkpoint_task(task)
+        for event in events:
+            self._events.publish(event)
+
+    def _tool_denied_event(self, task: Task, step: TaskStep, reason: str) -> AgentEvent:
         """Structured observation of a permission refusal (Phase 2)."""
-        self._events.emit(
+        return self._events.build(
             EventType.TOOL_DENIED,
             task_id=task.id,
             step_id=step.id,
@@ -382,16 +422,17 @@ class Executor:
         """End the task as CANCELLED with exactly one (terminal) checkpoint.
 
         Callers have already moved the affected step(s) to CANCELLED in
-        memory. Order: task → CANCELLED, **one** checkpoint, then
-        ``TOOL_DENIED{denied_reason}`` (if given), then ``TASK_CANCELLED``.
-        The CANCELLED step is therefore durable before ``TOOL_DENIED``
-        (the §4.7 property that keeps PENDING + ``TOOL_DENIED`` unreachable).
+        memory. Order: task → CANCELLED; build ``TOOL_DENIED{denied_reason}``
+        (if given) and ``TASK_CANCELLED``; **one** checkpoint that persists the
+        task and both events atomically; then dispatch them in that order.
+        ``TOOL_DENIED`` is never durable without the CANCELLED step (the §4.7
+        property that keeps PENDING + ``TOOL_DENIED`` unreachable).
         """
         task.error = reason
         task.transition(TaskState.CANCELLED, now=self._clock())
-        self._checkpoint_task(task)
+        events: list[AgentEvent] = []
         if denied_reason is not None:
-            self._emit_tool_denied(task, step, denied_reason)
+            events.append(self._tool_denied_event(task, step, denied_reason))
         data: dict[str, object] = (
             {"error_code": "task_cancelled", "tool_name": step.tool_name}
             if redact_sensitive_events
@@ -403,7 +444,9 @@ class Executor:
             data["error_code"] = "task_cancelled"
             data["reason"] = "cancel_requested"
             data["cancel_reason"] = cancel_reason
-        self._events.emit(EventType.TASK_CANCELLED, task_id=task.id, data=data)
+        events.append(self._events.build(EventType.TASK_CANCELLED, task_id=task.id, data=data))
+        # One transaction: CANCELLED task + TOOL_DENIED + TASK_CANCELLED.
+        self.checkpoint_terminal(task, events)
         return False
 
     def _fail_task(
@@ -415,9 +458,27 @@ class Executor:
     ) -> None:
         task.error = error
         task.transition(TaskState.FAILED, now=self._clock())
-        self._checkpoint_task(task)
-        self._events.emit(
-            EventType.TASK_FAILED,
-            task_id=task.id,
-            data={"error": "agent task failed"} if redact_sensitive_events else {"error": error},
+        self.checkpoint_terminal(
+            task,
+            [
+                self._events.build(
+                    EventType.TASK_FAILED,
+                    task_id=task.id,
+                    data={"error": "agent task failed"}
+                    if redact_sensitive_events
+                    else {"error": error},
+                )
+            ],
         )
+
+
+def _accepts_events(checkpoint: Callable[..., Any]) -> bool:
+    """True if ``checkpoint`` takes an ``events`` keyword (atomic terminal save)."""
+    try:
+        parameter = inspect.signature(checkpoint).parameters.get("events")
+    except (TypeError, ValueError):
+        return False
+    return parameter is not None and parameter.kind in (
+        inspect.Parameter.KEYWORD_ONLY,
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+    )

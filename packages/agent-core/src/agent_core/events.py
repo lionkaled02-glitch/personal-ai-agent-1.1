@@ -178,7 +178,23 @@ class EventBus:
         data: dict[str, Any] | None = None,
     ) -> AgentEvent:
         """Record and dispatch one event. Returns the recorded event."""
-        event = AgentEvent(
+        return self.publish(self.build(event_type, task_id=task_id, step_id=step_id, data=data))
+
+    def build(
+        self,
+        event_type: EventType,
+        *,
+        task_id: str | None = None,
+        step_id: str | None = None,
+        data: dict[str, Any] | None = None,
+    ) -> AgentEvent:
+        """Create (bounded, redacted, id + timestamp) an event **without** dispatching it.
+
+        Used for terminal events that are persisted atomically with the
+        terminal task checkpoint and then dispatched with :meth:`publish`
+        (same ``event_id``, so a persistence subscriber deduplicates them).
+        """
+        return AgentEvent(
             type=event_type,
             task_id=task_id,
             step_id=step_id,
@@ -186,6 +202,9 @@ class EventBus:
             timestamp=self._clock(),
             data=redact_event_value(bounded_value(dict(data or {}))),
         )
+
+    def publish(self, event: AgentEvent) -> AgentEvent:
+        """Record and dispatch an event created by :meth:`build`."""
         with self._lock:
             self.history.append(event)
             handlers = list(self._handlers)

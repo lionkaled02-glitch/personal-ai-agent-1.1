@@ -644,13 +644,20 @@ same database's `events` table, filtered by `task_id`, then by `step_id` in the 
 | PENDING | none | `NOT_STARTED` | none | allowed: normal execution |
 | PENDING | `TOOL_REQUESTED` and/or `APPROVAL_REQUIRED`, **no `TOOL_STARTED`** | `APPROVAL_INTERRUPTED` | none (already safe); `task.error = "paused while awaiting approval; resume requests approval again"` | allowed. A **new** `APPROVAL_REQUIRED` is emitted, and the tool runs **only after a new `decide(True)`** |
 | PENDING | **`TOOL_STARTED`** (with or without `TOOL_COMPLETED`/`FAILED`/`INPUT_INVALID`/`OUTPUT_INVALID`) | `TOOL_INTERRUPTED` | step **PENDING→RUNNING** (legal transition); `task.error = "interrupted after tool <name> started; inspect or cancel"` | **refused**: the existing Phase 0 rule now applies → API 409. No automatic re-execution; the existing safe recovery policy applies (inspect, then cancel) |
-| PENDING | `TOOL_DENIED` | `INCONSISTENT` (unreachable: the executor checkpoints CANCELLED *before* emitting `TOOL_DENIED`) | step PENDING→RUNNING as a fail-closed marker; error `"inconsistent recovery state"` | refused |
+| PENDING | `TOOL_DENIED` | `INCONSISTENT` (unreachable: `TOOL_DENIED` is persisted only in the same transaction as the CANCELLED step and the terminal task, §4.7 invariant) | step PENDING→RUNNING as a fail-closed marker; error `"inconsistent recovery state"` | refused |
 | RUNNING | any | `TOOL_INTERRUPTED` (unchanged Phase 0 behavior) | none | refused |
 
-- **Terminal-checkpoint invariant (M2a review correction, `PHASE2_M2A.md` §7):** the executor persists a CANCELLED
-  or FAILED step **only together with** the terminal task, in one checkpoint, and emits `TOOL_DENIED` /
-  `TASK_CANCELLED` / `TASK_FAILED` after it. No durable state has a non-terminal task with a CANCELLED/FAILED step,
-  and the "CANCELLED is durable before `TOOL_DENIED`" property behind the INCONSISTENT row still holds.
+- **Terminal-checkpoint invariant (M2a review corrections, `PHASE2_M2A.md` §7 and §8):** the executor persists a
+  CANCELLED or FAILED step **only together with** the terminal task, in one checkpoint. No durable state has a
+  non-terminal task with a CANCELLED/FAILED step.
+- **Terminal events are atomic with the terminal checkpoint (§8):** `TOOL_DENIED` → `TASK_CANCELLED`,
+  `TASK_FAILED` and `TASK_COMPLETED` are built first (`EventBus.build`: id and timestamp fixed, not dispatched),
+  written by `TaskStore.save(task, events=…)` in the **same** SQLite transaction as the terminal task, and then
+  dispatched in order with the same ids (`EventBus.publish`). The persistence subscriber's
+  `INSERT OR IGNORE` on the event id makes the live copy a no-op. A crash therefore leaves either the previous
+  checkpoint with no terminal event, or the terminal task with all of its terminal events exactly once. Recovery
+  needs no repair step. `TOOL_DENIED` can never be durable without the CANCELLED step (INCONSISTENT row stays
+  unreachable). Checkpoints that do not accept `events=` (test doubles) keep the old save-then-emit order.
   Fail-closed for databases written by older code: `recover_incomplete` flags a non-terminal task with such a step
   as `"inconsistent recovery state: …; inspect or cancel"`, and both `TaskManager.resume` and `Executor.resume`
   refuse it (API 409). Cancel stays available.
@@ -691,9 +698,10 @@ final checkpoint overwrites the row with the in-memory object.
 | approved, then the token is seen before the tool | `True` | PENDING→CANCELLED (check sits **before** `transition(RUNNING)`) | RUNNING→CANCELLED; row RUNNING (mirror) → CANCELLED | APPROVAL_REQUIRED, TOOL_DENIED{reason: cancel_requested}, TASK_CANCELLED | **no** |
 | approved, no cancel | `True` | PENDING→RUNNING→COMPLETED/FAILED | normal | APPROVAL_REQUIRED, TOOL_STARTED, TOOL_COMPLETED/FAILED | yes, exactly once |
 
-- **Checkpoint ordering (M2a review correction):** for every row above, the step change and the task's terminal
-  transition are written in **one** checkpoint (the earlier "checkpoint" after the step, while the task was still
-  RUNNING, is gone). Event order is unchanged: `TOOL_DENIED` → `TASK_CANCELLED`.
+- **Checkpoint ordering (M2a review corrections):** for every row above, the step change, the task's terminal
+  transition **and** the `TOOL_DENIED` / `TASK_CANCELLED` events are written in **one** SQLite transaction (the
+  earlier "checkpoint" after the step, while the task was still RUNNING, is gone; §8 moved the terminal events
+  into the same transaction). Event types, payloads and order are unchanged: `TOOL_DENIED` → `TASK_CANCELLED`.
 - **Legality:** every transition is in today's maps. Task: RUNNING→CANCELLED, WAITING_FOR_USER→CANCELLED and
   WAITING_FOR_USER→RUNNING are allowed. Step: PENDING→CANCELLED and PENDING→RUNNING are allowed. **No transition
   is added.** The store does not validate transitions; it persists the executor's object. That object never

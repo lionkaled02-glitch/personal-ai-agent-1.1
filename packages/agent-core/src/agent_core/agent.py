@@ -354,12 +354,18 @@ class Agent:
         except PlanningError as exc:
             task.error = f"planning failed: {exc}"
             task.transition(TaskState.FAILED, now=self._clock())
-            self._events.emit(
-                EventType.TASK_FAILED,
-                task_id=task.id,
-                data={"error": "voice request planning failed"}
-                if input_channel == "voice"
-                else {"error": task.error},
+            # Terminal state + TASK_FAILED persisted together (M2a review).
+            self._executor.checkpoint_terminal(
+                task,
+                [
+                    self._events.build(
+                        EventType.TASK_FAILED,
+                        task_id=task.id,
+                        data={"error": "voice request planning failed"}
+                        if input_channel == "voice"
+                        else {"error": task.error},
+                    )
+                ],
             )
             return task
 
@@ -424,5 +430,8 @@ class Agent:
         }
         if input_channel != "voice":
             data["error"] = task.error
-        self._events.emit(EventType.TASK_CANCELLED, task_id=task.id, data=data)
+        # Terminal state + TASK_CANCELLED persisted together (M2a review).
+        self._executor.checkpoint_terminal(
+            task, [self._events.build(EventType.TASK_CANCELLED, task_id=task.id, data=data)]
+        )
         return task

@@ -1,6 +1,6 @@
 # NOVA AUTONOMOUS: Phase 2, Milestone M2a (Control Plane)
 
-**Status:** implemented; review correction applied (§7) and waiting for review. **M2b has not started.**
+**Status:** implemented; review corrections applied (§7, §8) and waiting for review. **M2b has not started.**
 **Branch:** `arena/479d1605-personal-ai-agent-1-1`, base `140415c` (M1 accepted).
 **Spec followed:** `PHASE2_ARCHITECTURE.md` §3.4, §3.4.1, §4.3, §4.7, §4.8, §9.2, §9.3 (M2a row), D11, D13,
 D17(a), D18.
@@ -101,9 +101,9 @@ byte-identical.
 
 | Gate | M1 fix (`140415c`) | **M2a** |
 | --- | --- | --- |
-| pytest (`-o addopts="" -q`) | 1162 passed / 5 skipped | **1230 passed / 5 skipped** (after §7: **1248 / 5**) |
-| mypy strict | 0 issues / 214 files | **0 issues / 221 files** (after §7: **0 / 222**) |
-| ruff format --check | 240 files | **248 files formatted** (after §7: **249**) |
+| pytest (`-o addopts="" -q`) | 1162 passed / 5 skipped | **1230 passed / 5 skipped** (after §7: **1248 / 5**; after §8: **1272 / 5**) |
+| mypy strict | 0 issues / 214 files | **0 issues / 221 files** (after §7 and §8: **0 / 222**) |
+| ruff format --check | 240 files | **248 files formatted** (after §7 and §8: **249**) |
 | ruff check | clean | **clean** |
 | `git diff --quiet -- data` | clean | **clean** (sha256 of all 3 DBs verified after the full run) |
 | stress: 8 control-plane/recovery files × 25 runs | – | **0 failures** (85 tests per run) |
@@ -219,3 +219,106 @@ mypy strict **0 issues / 222 files**; ruff format **249 files** clean; ruff chec
 byte-identical (sha256 verified after the full run). Stress: 9 control-plane/recovery files × 25 runs →
 **0 failures** (103 tests per run).
 
+## 8. Review correction #2: terminal-event durability
+
+**Finding (review of `73df379`):** every terminal path wrote the terminal checkpoint first and only then emitted
+`TOOL_DENIED` / `TASK_CANCELLED` / `TASK_FAILED`. Those events become durable only when the synchronous
+persistence subscriber (`store.append_event`) runs, so a crash between the checkpoint and the emits left a
+terminal task with missing terminal audit events. `test_crash_at_every_checkpoint_recovers_consistently`
+explicitly accepted that state (`"TOOL_DENIED" not in durable` after the terminal checkpoint).
+
+**Q1. Is the window acceptable under the existing contract? No.** Nothing documents it as allowed. The design
+requires the opposite: "Durable-first: anything needed after a restart is in SQLite" (`PHASE2_ARCHITECTURE.md` §3.1 principle 4), the D18
+audit trail and the §4.8 event invariants. The only trace of the window was the websocket re-drain comment in
+`api.py`, which handles a *live* reader racing the final append, not a crash. The window was also observable
+by M2b: a CANCELLED child without `TASK_CANCELLED` (or without `TOOL_DENIED{cancel_requested}`) is a
+contradictory audit trail.
+
+**Q2. Can the task and its terminal events be persisted atomically? Yes, without weakening the invariant.** Both
+tables live in the same SQLite file, and `append_event` already inserts with `INSERT OR IGNORE` on the event id.
+The single terminal checkpoint stays single; it now also carries the terminal events:
+1. **`EventBus`** (`events.py`): `emit` is now `publish(build(...))`. `build` creates the bounded, redacted
+   event with its id and timestamp without dispatching it. `publish` appends it to `history` and dispatches it.
+   `emit`'s behaviour is unchanged.
+2. **`TaskStore.save(task, *, events=())`** (`store.py`): upserts the task row and inserts the events in the
+   **same** transaction (`INSERT OR IGNORE`, shared with `append_event` through `_insert_event_row`). Events for
+   another task id are rejected with `ValueError` before anything is written. `save(task)` without events is
+   unchanged.
+3. **`Executor.checkpoint_terminal(task, events)`** (`executor.py`) requires a terminal task. It calls the
+   checkpoint with `events=[…to_dict()]` when the checkpoint accepts an `events` keyword (`store.save` does;
+   detected once with `inspect.signature`), then publishes the same events in order. The persistence subscriber
+   then inserts nothing new. Callers: `_cancel_task` (`TOOL_DENIED{reason}` if any, then `TASK_CANCELLED`),
+   `_fail_task` (`TASK_FAILED`), and verification (`TASK_COMPLETED` / `TASK_FAILED`). A checkpoint without
+   `events` (plain test doubles such as `list.append`) keeps the previous save-then-emit order.
+4. **Agent terminal paths without a checkpoint before** (`agent.py`): planning failure (`TASK_FAILED`) and
+   `_cancel_before_execution` (`TASK_CANCELLED`) now go through `checkpoint_terminal`. Previously these emitted
+   the event and the manager saved the terminal task afterwards: the reverse window (event durable, task not
+   terminal). Same final state and events; one extra, terminal, checkpoint.
+5. **TaskManager terminal paths** (`manager.py`): the resume-failure path and `_record_subtask_failure` use
+   `_save_with_event`, which (for a real `EventBus`) builds the `TASK_FAILED` event, saves it atomically with the
+   terminal task, then publishes it. Both halves stay independently best-effort (`suppress(Exception)`), as
+   before; a duck-typed bus without `build`/`publish` keeps the old order (used by
+   `test_cancel_resume_gaps.py`, unmodified). `_maybe_finalize_mission` now writes the CANCELLED mission row
+   and its `TASK_CANCELLED` in one `save(..., events=[...])` call instead of `save` + `append_event`.
+
+**Q3. Recovery repair? Not needed, deliberately not added.** With atomic persistence there is no durable state to
+repair. Repair would have meant synthesising audit events after the fact: guessing the original reason and
+payload (for example, D18's `cancel_requested` vs `approval_denied` cannot be derived from the task row) and
+writing events with invented timestamps. It would also need a deduplication rule against a late live copy.
+Atomic persistence avoids all of that.
+
+**Paths not changed, and why:**
+
+| Path | Events? | Why unchanged |
+| --- | --- | --- |
+| `TaskManager.cancel` (queued future), `_cancel_persisted`, `_mark_cancelled_before_execution` | **none emitted** (Phase 0 behaviour) | no event, so no window. Adding events would change plain-task behaviour (out of scope) |
+| step COMPLETED checkpoint; non-terminal step events (`TOOL_*`, `APPROVAL_REQUIRED`) | per-step | covered by the §4.7 classifier (`TOOL_STARTED` durable before the tool body) |
+| `recover_incomplete` | none | one UPDATE per task in one transaction (unchanged) |
+| `TaskManager._run` / `_resume` / `_run_subtask` re-save after the agent returns | none | idempotent re-save of the same terminal row |
+
+**Behavior impact:** event types, payloads, reasons (D18) and order are unchanged; `history` and live subscribers
+see the same sequence. Final stored tasks are unchanged. Differences: a terminal task and its terminal events
+are now committed together, and the two agent paths above write one terminal checkpoint. No transition was
+added; Ollama, Gateway, Planner, ToolRuntime, permissions, ApprovalBroker, API and transition maps are untouched.
+
+**Tests** (`tests/test_m2a_checkpoint_consistency.py`, now 42; +24 new; no other test file changed):
+
+| Test | What it proves |
+| --- | --- |
+| `_CrashingCheckpoint` (helper) | Now has the production `store.save` signature and forwards `events=`; records each checkpoint's event batch. |
+| `test_terminal_paths_write_a_single_terminal_checkpoint` ×6 (**strengthened**) | Only the terminal checkpoint carries events, and exactly the expected terminal ones in order; no duplicate event id or terminal event in the store. |
+| `test_crash_at_every_checkpoint_recovers_consistently` ×6 (**strengthened**) | A crash right after the terminal checkpoint now **requires** the durable tail `TOOL_DENIED → TASK_CANCELLED` (or `TASK_FAILED`). A crash before it requires that no terminal event is durable. After restart, recovery and resume, the log has no duplicate event id, no duplicate `TOOL_DENIED` per step, and exactly one terminal lifecycle event iff the task is terminal. |
+| `test_crash_inside_terminal_transaction_keeps_previous_checkpoint` ×6 | The task row and all terminal event rows are written, then the process dies before COMMIT. After restart neither the terminal state nor any terminal event is durable; recovery pauses the previous checkpoint. Token and deny scenarios resume safely. In `plain_tool_failure`, `TOOL_STARTED`/`TOOL_FAILED` were already durable, so the step is §4.7 `TOOL_INTERRUPTED` and resume is refused (the tool is never re-run). |
+| `test_crash_between_terminal_persistence_and_dispatch_loses_nothing` ×12 | Death during the live dispatch, either before the first terminal event reaches any subscriber or at the last one, after the earlier ones were re-persisted. After restart: terminal, `recover` → 0, the exact terminal events and D18 reasons each once, resume refused. |
+| `test_store_save_events_is_idempotent_and_validated` | Repeated `save(events=…)` plus `append_event` with the same id → one row. Events for another task are rejected with nothing written. |
+| `test_manager_resume_failure_persists_task_failed_atomically` ×2 | With and without a crash while `TASK_FAILED` is dispatched: FAILED + exactly one `TASK_FAILED`. |
+| `test_manager_subtask_failure_persists_task_failed_atomically` ×2 | Same for `_record_subtask_failure` through `submit_subtask`. |
+| `test_mission_cancel_finalization_is_atomic` | A crash inside the finalize transaction leaves the mission non-terminal with no `TASK_CANCELLED`. The retry gives CANCELLED + exactly one `TASK_CANCELLED`. |
+
+**Mutation checks** (each reverted afterwards; sources verified byte-identical):
+
+| Mutation | Result (of 42) |
+| --- | --- |
+| M1: executor saves the terminal task without events, then publishes (the `73df379` behaviour) | **30 fail** |
+| M2: `TaskStore.save` drops `events` | **27 fail** |
+| M3: `TaskStore.save` commits the task before inserting events (two transactions) | **7 fail** (all in-transaction tests) |
+| M4: executor re-emits with new event ids instead of publishing the persisted ones | **15 fail** (duplicates) |
+| M5: manager `_save_with_event` saves without events | **2 fail** |
+| M6: mission finalize `save` + separate `append_event` | **1 fail** |
+| M7: terminal events published before the terminal checkpoint | **16 fail** |
+
+**Design constraints retained (unchanged by this correction):**
+- **VERIFYING-recovery gap:** a crash during verification leaves a VERIFYING row that `recover_incomplete`
+  (Phase 0) does not pause. It is still not fixed. Its terminal events are now atomic with the COMPLETED/FAILED
+  checkpoint once verification finishes.
+- **M2b superseded mission steps:** mission reconcile must handle superseded CANCELLED mission steps
+  (`superseded:r<n>`, `kind='mission'`) explicitly, without weakening the plain/subtask fail-closed rule (§7).
+- **Observation (pre-existing, not changed):** `TaskStore.events` orders by `(timestamp, id)`. Two events with
+  an identical timestamp are therefore read back in event-id (random UUID) order. This was equally true before
+  §8, since ids and timestamps are assigned the same way, and no test with the real clock has hit it.
+  Reported only.
+
+**Gates after correction #2:** pytest **1272 passed / 5 skipped** (1248 + 24); mypy strict **0 issues / 222
+files**; ruff format **249 files** clean; ruff check clean; `data/*.sqlite3` byte-identical (`git diff --quiet --
+data` and sha256 verified after the full run). Stress: 9 control-plane/recovery files × 25 runs → **0 failures**
+(127 tests per run).

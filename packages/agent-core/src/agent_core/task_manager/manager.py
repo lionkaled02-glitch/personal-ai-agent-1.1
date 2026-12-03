@@ -33,7 +33,7 @@ from typing import Any
 
 from ..agent import Agent
 from ..cancellation import CancellationToken, cancellation_scope
-from ..events import AgentEvent, EventType, bounded_text, utc_now
+from ..events import AgentEvent, EventBus, EventType, bounded_text, utc_now
 from ..tasks import StepStatus, Task, TaskState
 from .recovery import inconsistent_terminal_step_error
 from .store import LineageError, TaskLineage, TaskStore
@@ -225,14 +225,7 @@ class TaskManager:
             task.error = f"resume failed: {exc}"
             if not task.is_terminal() and task.can_transition(TaskState.FAILED):
                 task.transition(TaskState.FAILED, now=task.updated_at)
-            with suppress(Exception):
-                self.store.save(task)
-            with suppress(Exception):
-                agent.events.emit(
-                    EventType.TASK_FAILED,
-                    task_id=task.id,
-                    data={"error": task.error},
-                )
+            self._save_with_event(agent, task, EventType.TASK_FAILED, {"error": task.error})
             return task
         self.store.save(result)
         return result
@@ -403,17 +396,55 @@ class TaskManager:
 
     def _record_subtask_failure(self, agent: Agent, task_id: str, exc: Exception) -> None:
         error = bounded_text(f"subtask failed: {type(exc).__name__}", 200)
-        with suppress(Exception):
-            stored = self.store.get(task_id)
-            if stored is not None and not stored.is_terminal():
-                stored.error = error
-                if stored.can_transition(TaskState.FAILED):
-                    stored.transition(TaskState.FAILED, now=utc_now())
+        stored: Task | None = None
+        try:
+            candidate = self.store.get(task_id)
+            if candidate is not None and not candidate.is_terminal():
+                candidate.error = error
+                if candidate.can_transition(TaskState.FAILED):
+                    candidate.transition(TaskState.FAILED, now=utc_now())
                 else:
-                    stored.transition(TaskState.CANCELLED, now=utc_now())
-                self.store.save(stored)
+                    candidate.transition(TaskState.CANCELLED, now=utc_now())
+                stored = candidate
+        except Exception:
+            stored = None  # nothing to save; the event is still announced
+        self._save_with_event(
+            agent, stored, EventType.TASK_FAILED, {"error": error}, task_id=task_id
+        )
+
+    def _save_with_event(
+        self,
+        agent: Agent,
+        task: Task | None,
+        event_type: EventType,
+        data: dict[str, Any],
+        *,
+        task_id: str | None = None,
+    ) -> None:
+        """Best-effort terminal save + event for worker-failure paths.
+
+        With a real :class:`EventBus` the event is built first, persisted in
+        the **same** transaction as ``task`` and then published with the same
+        id (the persistence subscriber ignores the duplicate) — so a crash
+        cannot leave the terminal task without its terminal event (M2a
+        review). Any other bus keeps the previous save-then-emit order.
+        Each half stays independently best-effort, as before.
+        """
+        target = task.id if task is not None else task_id
+        bus = agent.events
+        if isinstance(bus, EventBus):
+            event = bus.build(event_type, task_id=target, data=data)
+            if task is not None:
+                with suppress(Exception):
+                    self.store.save(task, events=[event.to_dict()])
+            with suppress(Exception):
+                bus.publish(event)
+            return
+        if task is not None:
+            with suppress(Exception):
+                self.store.save(task)
         with suppress(Exception):
-            agent.events.emit(EventType.TASK_FAILED, task_id=task_id, data={"error": error})
+            bus.emit(event_type, task_id=target, data=data)
 
     def _submit_mission_job(self, mission_id: str, job: Callable[[CancellationToken], Any]) -> None:
         """Run a mission-level job on the mission pool inside the mission scope.
@@ -511,19 +542,22 @@ class TaskManager:
                         step.error = reason
                 mission.transition(TaskState.CANCELLED, now=utc_now())
                 mission.error = f"mission cancelled: {reason}"
-                self.store.save(mission)
-                self.store.append_event(
-                    AgentEvent(
-                        type=EventType.TASK_CANCELLED,
-                        task_id=mission_id,
-                        event_id=str(uuid.uuid4()),
-                        timestamp=utc_now(),
-                        data={
-                            "error_code": "task_cancelled",
-                            "reason": "cancel_requested",
-                            "cancel_reason": reason,
-                        },
-                    ).to_dict()
+                # Terminal mission + TASK_CANCELLED in one transaction.
+                self.store.save(
+                    mission,
+                    events=[
+                        AgentEvent(
+                            type=EventType.TASK_CANCELLED,
+                            task_id=mission_id,
+                            event_id=str(uuid.uuid4()),
+                            timestamp=utc_now(),
+                            data={
+                                "error_code": "task_cancelled",
+                                "reason": "cancel_requested",
+                                "cancel_reason": reason,
+                            },
+                        ).to_dict()
+                    ],
                 )
             for child in children:
                 self._tokens.pop(child.task_id, None)

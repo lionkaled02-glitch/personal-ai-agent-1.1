@@ -22,6 +22,7 @@ import re
 import sqlite3
 import threading
 from collections import defaultdict
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
@@ -174,7 +175,19 @@ class TaskStore:
     def _connect(self) -> sqlite3.Connection:
         return sqlite3.connect(self.path, check_same_thread=False)
 
-    def save(self, task: Task) -> None:
+    def save(self, task: Task, *, events: Sequence[Mapping[str, Any]] = ()) -> None:
+        """Upsert ``task``; with ``events``, persist them in the **same** transaction.
+
+        ``events`` (``AgentEvent.to_dict()`` shape, all for ``task.id``) is
+        how a terminal checkpoint makes the terminal task state and its
+        terminal audit events durable atomically (M2a review): either both
+        are on disk or neither is. Events use ``INSERT OR IGNORE`` on their
+        id, exactly like :meth:`append_event`, so the later live dispatch of
+        the same events through a persistence subscriber adds no duplicate.
+        """
+        for event in events:
+            if event.get("task_id") != task.id:
+                raise ValueError("checkpoint events must belong to the saved task")
         payload = json.dumps(
             task.model_dump(mode="json"), ensure_ascii=False, separators=(",", ":")
         )
@@ -186,6 +199,20 @@ class TaskStore:
                 "updated_at=excluded.updated_at",
                 (task.id, task.state.value, payload, task.updated_at.isoformat()),
             )
+            for event in events:
+                self._insert_event_row(db, event)
+
+    @staticmethod
+    def _insert_event_row(db: sqlite3.Connection, event: Mapping[str, Any]) -> None:
+        db.execute(
+            "INSERT OR IGNORE INTO events(id,task_id,payload,timestamp) VALUES(?,?,?,?)",
+            (
+                event["event_id"],
+                event.get("task_id"),
+                json.dumps(dict(event), ensure_ascii=False, separators=(",", ":")),
+                event["timestamp"],
+            ),
+        )
 
     def bind_idempotency(self, key: str, task_id: str, created_at: str) -> bool:
         """Atomically bind an idempotency key; return False if already bound."""
@@ -500,15 +527,7 @@ class TaskStore:
 
     def append_event(self, event: dict[str, Any]) -> None:
         with self._lock, self._connect() as db:
-            db.execute(
-                "INSERT OR IGNORE INTO events(id,task_id,payload,timestamp) VALUES(?,?,?,?)",
-                (
-                    event["event_id"],
-                    event.get("task_id"),
-                    json.dumps(event, ensure_ascii=False, separators=(",", ":")),
-                    event["timestamp"],
-                ),
-            )
+            self._insert_event_row(db, event)
 
     def events(
         self, task_id: str, limit: int = 200, after_event_id: str | None = None
