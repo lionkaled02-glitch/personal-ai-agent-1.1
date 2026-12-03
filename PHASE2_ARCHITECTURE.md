@@ -1,8 +1,8 @@
-# NOVA AUTONOMOUS — Phase 2 Architecture Design Review (v2)
+# NOVA AUTONOMOUS — Phase 2 Architecture Design Review (v3)
 
 **Status:** DESIGN REVIEW ONLY. No Phase 2 code has been written. No existing files have been changed
 (this document is the only file touched).
-**Baseline:** branch `arena/479d1605-personal-ai-agent-1-1` @ `28291e0` (v1 of this document on top of
+**Baseline:** branch `arena/479d1605-personal-ai-agent-1-1` @ `de33e39` (v2 of this document; v1 `28291e0`;
 Phase 0 + Phase 1 `259f8c3`). Gates: pytest **1009 passed / 5 skipped**, mypy strict **0 issues / 203 files**,
 ruff + format clean.
 **Constraints honored:** one unified system, **one central orchestrator**, **no second execution engine**.
@@ -34,6 +34,29 @@ is a no-op when no scope is set. Phase 2 also changes `task_manager/manager.py`,
 `events.py`, `config.py` and `api.py` additively. **Unchanged:** `planner.py`, `providers/*` (including
 `ollama_provider.py`), `providers/gateway.py`, `tool_runtime.py`, `tools.py`, `permissions.py`,
 `approval/broker.py`, `tasks.py`, and all tool packs. The full list is in §3.2.
+
+### 0.1 Revision v3: response to the second review
+
+Each point was checked by **running** the current code, not only by reading it: a `TaskManager` + real
+SQLite store with a blocking MEDIUM tool, inspected while the approval was pending and again while the tool
+body ran, plus a `ThreadPoolExecutor` ContextVar probe. Scratch script in `/tmp`; no repository file changed.
+
+| # | Review point | What the code actually does | v3 resolution | Where | Tests |
+| --- | --- | --- | --- | --- | --- |
+| 1 | **ContextVar propagation** | **Confirmed:** a `ThreadPoolExecutor` worker sees the ContextVar's *default*, not the submitter's value (verified on Python 3.11). On Python 3.14 free-threaded builds, new threads *may* inherit the creating thread's context. Pool threads are reused, so that would leak a stale context. | The token is passed as an **explicit function argument** to the worker function. `cancellation_scope(token)` is entered **inside the worker thread that calls `Agent.run`**, and reset in `finally`. A child token links to its parent (`CancellationToken(parent=mission_token)`), so a mission cancel from **any** thread is visible to the child immediately. Nothing relies on context inheritance in either direction. | §3.4.1 | **CX1–CX6** |
+| 2 | **Restart during approval** | **The premise needs correcting:** during an approval wait the stored step is **PENDING**, not RUNNING. The executor moves a step to RUNNING only *after* approval. So a restart during approval is already resumable, with no Phase 0 conflict. **However, a real pre-existing Phase 0 gap was found:** the executor **never persists** RUNNING. While the tool body runs, the stored step is still PENDING (reproduced), so Phase 0's "never resume an interrupted RUNNING step" rule **never triggers in practice**, and a crash mid-tool is resumable today. | Event-log classification during recovery. **APPROVAL_REQUIRED without TOOL_STARTED** → step stays PENDING → resume issues a **new** approval request. **TOOL_STARTED exists** → step PENDING→RUNNING (a legal transition) → the existing Phase 0 refusal now actually applies. This is sound because `TOOL_STARTED` is provably durable before the tool body runs. **This requires a change to an existing interface:** `TaskStore.recover_incomplete` (D17). | §4.7 | **RA1–RA9** |
+| 3 | **Child terminal state on approval failure** | Deny, timeout, full queue and no channel all mean `request_approval` → `False` → step PENDING→CANCELLED → `TOOL_DENIED(approval_denied)` → task RUNNING→CANCELLED → `TASK_CANCELLED`. All transitions are legal. **Gap:** a sibling cancelled by the cascade (via `broker.cancel_task`) is also recorded as `approval_denied`, which is a contradictory audit trail. | A full transition and event table per cause, all checked against `_ALLOWED_TRANSITIONS`/`_STEP_TRANSITIONS` with **no new transitions**. A token-aware denial reason (`cancel_requested`) in the executor hook (D18; plain tasks unchanged). A mission cancel sequence with no bounce back to RUNNING, and 7 event invariants checked in every mission test. | §4.8 | **AF1–AF8** |
+
+**Changes to existing interfaces that v3 makes explicit** (nothing is assumed to exist already):
+- `TaskStore.recover_incomplete()`: reads the `events` table of the same database to classify interrupted
+  steps. The signature and return value keep their meaning (D17).
+- `Executor`: in addition to the v2 cancellation checks, the **denial branch** reads the token so it can record
+  `cancel_requested` instead of `approval_denied` (D18).
+- `TaskManager`: new worker functions `_run_subtask(agent, request, task_id, token)` and
+  `_run_mission(orchestrator, mission, token)`. Plain `_run` enters an explicit clean scope (`None`), which has
+  no behavioral effect. The `agent_factory` signature is unchanged.
+- **Not changed:** `ApprovalBroker`, `EventBus`, `ToolRuntime`, `tasks.py` transition maps, `planner.py`,
+  providers/Ollama, Phase 0 API security.
 
 ---
 
@@ -149,10 +172,10 @@ request → Agent.run() → ContextBuilder → Planner.plan() → Plan → Execu
 
 | File | Change | Why unavoidable |
 | --- | --- | --- |
-| `executor.py` | `_execute_remaining`: before each non-completed step, and again after an approval is granted but before `ToolRuntime`, `if (tok := current_cancellation()) and tok.is_set(): step PENDING→CANCELLED; _cancel_task(...)` with `error_code="task_cancelled"`, `reason=tok.reason` | Point 1: no cancellation path exists for a running task (§11 K1) |
+| `executor.py` | `_execute_remaining`: before each non-completed step, and again after an approval is granted but before `step.transition(RUNNING)`, `if (tok := current_cancellation()) and tok.is_set(): step PENDING→CANCELLED; _cancel_task(...)` with `error_code="task_cancelled"`, `reason=tok.reason`. **v3:** in the approval-denied branch, `reason = "cancel_requested" if token set else "approval_denied"` (D18, §4.8) | Point 1: no cancellation path exists for a running task (§11 K1, K19) |
 | `agent.py` | `run()`: check the token after planning returns and before `executor.execute` (PLANNING→CANCELLED is a legal transition) | Same. The model call itself is not interruptible (bounded by `MODEL_TIMEOUT_S`) |
-| `task_manager/manager.py` | cancel-token registry; dedicated **mission pool** and **subtask pool**; `submit_mission`, `submit_subtask`, `wait_subtasks`; lineage-aware `cancel`/`resume`; `specialist_factory` constructor parameter (optional) | Points 1 and 5; also avoids a pool deadlock (§11 K4) |
-| `task_manager/store.py` | tables `task_lineage`, `mission_plan_revisions` (`CREATE TABLE IF NOT EXISTS`); `create_subtask(placeholder, lineage)` (single transaction), `lineage(task_id)`, `children(mission_id)`, `save_plan_revision(...)` | Point 5 (§11 K2) |
+| `task_manager/manager.py` | cancel-token registry; dedicated **mission pool** and **subtask pool**; `submit_mission`, `submit_subtask`, `wait_subtasks`; lineage-aware `cancel`/`resume`; `specialist_factory` constructor parameter (optional). **v3:** worker functions receive the token as an **explicit argument** and enter `cancellation_scope` on the worker thread (§3.4.1) | Points 1 and 5; also avoids a pool deadlock (§11 K4, K16) |
+| `task_manager/store.py` | tables `task_lineage`, `mission_plan_revisions` (`CREATE TABLE IF NOT EXISTS`); `create_subtask(placeholder, lineage)` (single transaction), `lineage(task_id)`, `children(mission_id)`, `save_plan_revision(...)`. **v3:** `recover_incomplete` classifies non-terminal steps from durable events (§4.7, D17) | Point 5 (§11 K2); restart safety (§11 K17) |
 | `events.py` | additive `EventType` members (§3.7) | UI and audit |
 | `config.py` | additive `NOVA_*` settings (§3.6, §6), all optional with safe defaults | budgets and routing |
 | `apps/backend/src/api.py` | `POST /missions`, `GET /missions/{id}`, `/approvals` enrichment, lineage-aware cancel/resume responses, specialist factory wiring | Points 2 and 5 |
@@ -225,6 +248,49 @@ not `kind='mission'`. So a subtask cannot spawn a mission.
 
 There is no wait cycle: mission threads wait on the subtask pool, and subtask threads never wait on mission
 threads. Plain tasks are never starved by missions.
+
+#### 3.4.1 Token propagation across threads (v3)
+
+**Verified:** `concurrent.futures.ThreadPoolExecutor` does **not** copy `contextvars` into worker threads. On
+the sandbox interpreter (Python 3.11) a worker reads the ContextVar's default (`None`), not the submitter's
+value. On Python 3.14 free-threaded builds, `sys.flags.thread_inherit_context` can make *new* threads inherit
+the creating thread's context. Pool threads are created lazily by whichever thread happens to call `submit`
+and are then **reused**, so inheritance would attach a stale context to later, unrelated jobs. **The design
+therefore never relies on ContextVar inheritance, in either direction.** The ContextVar is only a
+same-thread carrier from the worker function down to the executor's check points.
+
+1. **The token is an explicit object.** `CancellationToken(parent: CancellationToken | None = None)` wraps a
+   `threading.Event`. `set(reason)` is idempotent; the first reason wins. `is_set()` returns
+   `self._event.is_set() or (parent is not None and parent.is_set())`, with depth ≤ 2 (mission → child).
+   `threading.Event` provides cross-thread visibility.
+2. **The token travels as a function argument, not through context.** `submit_subtask` creates
+   `child_token = CancellationToken(parent=mission_token)`, records it in `self._tokens[child_id]`, and calls
+   `self._subtask_pool.submit(self._run_subtask, agent, objective, child_id, child_token)`.
+3. **The scope is entered on the thread that actually runs `Agent.run`:**
+   ```python
+   def _run_subtask(self, agent, request, task_id, token):  # executes ON the pool worker thread
+       with cancellation_scope(token):  # ContextVar.set(token) in THIS thread
+           # planner, executor, approval callback and ToolRuntime all run on this same thread
+           task = agent.run(request, task_id=task_id)
+       self.store.save(task)
+   ```
+   `cancellation_scope` performs `ctx_token = _current.set(token)` and `_current.reset(ctx_token)` in `finally`,
+   so a reused worker thread returns to the default value even if the job raised.
+4. **Mission and plain threads too.** `_run_mission(orchestrator, mission, mission_token)` enters
+   `cancellation_scope(mission_token)` on the mission-pool thread. Plain `_run` enters `cancellation_scope(None)`,
+   which keeps reused threads explicitly clean. For plain tasks the checks are no-ops (D11, G3).
+5. **Single-thread guarantee for the checks (verified):** inside `agent_core`, the only thread or executor use
+   is in `task_manager/manager.py`. `EventBus.emit` calls handlers synchronously on the emitting thread. The
+   approval callback blocks that same thread. `ToolRuntime.execute` calls `registry.execute → tool.run`
+   synchronously. So every check point (§ table below) runs on the thread that entered the scope. CX6 turns
+   this into a static guard.
+6. **Cancel from any other thread.** `TaskManager.cancel(mission)` runs on the caller's thread (FastAPI runs
+   sync routes in its worker thread pool). It calls `mission_token.set("mission_cancelled")`, and every child
+   observes it **immediately** through its parent link, even if the orchestrator loop is blocked. Then, for
+   in-flight children: `child_token.set(...)` **before** `broker.cancel_task(child)` (ordering needed for D18),
+   and `future.cancel()` for queued children.
+7. Tools must not read the ContextVar. It exists only for the executor and agent check points, and tools
+   also run outside missions.
 
 **Cooperative cancellation points** (child runs inside `cancellation_scope(child_token)`):
 
@@ -440,15 +506,18 @@ UI: GET /approvals → [{task_id: child, step_id, tool_name, permission_level, r
     POST /approvals/{child_id}/{step_id}?approved=…   ← existing endpoint and existing broker, no change
 APPROVED  → child TOOL_STARTED → relay: count −1, mission back to RUNNING at 0; SUBTASK_APPROVAL_RESOLVED(approved)
             (if the child token was set in between, the post-approval check cancels BEFORE the tool runs)
-DENIED / EXPIRED (timeout_s) / QUEUE FULL (max_pending) → broker returns False → existing executor path:
-            step CANCELLED, TOOL_DENIED(approval_denied), child CANCELLED
+DENIED / EXPIRED (timeout_s) / QUEUE FULL (max_pending) / NO CHANNEL → broker returns False → existing path:
+            step PENDING→CANCELLED, TOOL_DENIED(approval_denied), child RUNNING→CANCELLED
             → relay SUBTASK_APPROVAL_RESOLVED(denied_or_expired) → orchestrator: mission cancel cascade
-              (siblings stopped, dependents never dispatched) → mission CANCELLED,
+              (siblings: TOOL_DENIED(cancel_requested), dependents never dispatched) → mission CANCELLED,
               error "approval denied or expired: <tool> in subtask <id>". NO retry, NO replan.
-RESTART while waiting → recover_incomplete: child WAITING→PAUSED (its step is still PENDING, because the
-            executor moves a step to RUNNING only AFTER approval), mission →PAUSED. Approvals are in-memory by
-            design, so nothing is auto-approved. Mission resume → child resume → APPROVAL_REQUIRED is
-            issued again → the user must decide again.
+              Exact transition/event table per cause and the event invariants: §4.8.
+RESTART while waiting → the stored step is PENDING (verified: the executor moves a step to RUNNING only AFTER
+            approval). recover_incomplete: child WAITING→PAUSED, mission →PAUSED, and the event-log classifier
+            marks the step APPROVAL_INTERRUPTED (APPROVAL_REQUIRED, no TOOL_STARTED) → resumable. Approvals
+            are in-memory by design, so nothing is auto-approved. Mission resume → child resume → a NEW
+            APPROVAL_REQUIRED → the user must decide again. If TOOL_STARTED is durable for the step, it is
+            TOOL_INTERRUPTED instead and resume is refused. Full rules: §4.7.
 MISSION CANCEL while waiting → broker.cancel_task(child) → denial path above; a late POST /approvals → 409 (existing)
 ```
 
@@ -466,8 +535,8 @@ MISSION CANCEL while waiting → broker.cancel_task(child) → denial path above
 
 ### 4.6 Restart recovery (only from SQLite)
 
-1. Startup: the existing `store.recover_incomplete()` (unchanged) pauses RUNNING/PLANNING/WAITING rows, mission
-   and children alike. **Nothing auto-resumes** (Phase 0 rule).
+1. Startup: `store.recover_incomplete()` pauses RUNNING/PLANNING/WAITING rows, mission and children alike, and
+   (**v3, D17**) classifies each non-terminal step from durable events (§4.7). **Nothing auto-resumes** (Phase 0 rule).
 2. `POST /tasks/{mission}/resume` → `TaskManager.resume` looks up lineage. If `kind='mission'` it goes to
    `_resume_mission`, which **bypasses the plain-task "no RUNNING step" check** (mission steps are RUNNING while
    children run; §11 K3). The reconcile rules below take its place.
@@ -484,6 +553,132 @@ MISSION CANCEL while waiting → broker.cancel_task(child) → denial path above
 
 4. A mission paused during PLANNING (no steps yet) → PAUSED→RUNNING and plan again (no side effects yet).
 5. Mission resume is refused if the mission is already active in this process (same rule as today).
+
+### 4.7 Restart during approval: event-log classification (v3)
+
+**Measured** with `TaskManager` + a real SQLite `TaskStore` + a MEDIUM tool that blocks:
+
+| Moment | Stored task state | Stored step status | Durable events (in order) |
+| --- | --- | --- | --- |
+| approval pending | WAITING_FOR_USER via the API mirror (RUNNING without the API) | **PENDING** | TASK_CREATED, PLAN_CREATED, TOOL_REQUESTED, APPROVAL_REQUIRED |
+| tool body executing | RUNNING | **PENDING** | … APPROVAL_REQUIRED, **TOOL_STARTED** |
+| tool returned | (continues) | COMPLETED / FAILED (checkpoint after the result) | … TOOL_COMPLETED / TOOL_FAILED |
+
+**Consequences:**
+
+1. **Correction of the review premise.** The step is **not** RUNNING while it waits for approval.
+   `Executor._run_step` requests approval while the step is PENDING and calls `step.transition(RUNNING)` only
+   after approval. A restart during approval therefore leaves a PENDING step in a PAUSED task. The existing
+   Phase 0 `resume` accepts it, and the executor re-runs that step from `TOOL_REQUESTED` → a new
+   `APPROVAL_REQUIRED` → a new broker entry in the new process. **No RUNNING→PENDING revert is needed**, and none
+   is designed: that transition is illegal in `_STEP_TRANSITIONS`, and the design never performs it.
+2. **Pre-existing Phase 0 gap (newly found; stated explicitly).** The executor **never checkpoints** the
+   RUNNING status of a step: the first checkpoint after `transition(RUNNING)` is the one after the tool returns.
+   So a crash **during the tool body** leaves the stored step PENDING. The Phase 0 rule "an interrupted RUNNING
+   step is never resumed" (`TaskManager.resume`, `Executor.resume`, and the `recover_incomplete` docstring)
+   **does not trigger** for real executions. Today, resuming would re-request approval (MEDIUM/HIGH) or
+   **re-execute immediately** (LOW). The existing test `test_recovery_does_not_make_interrupted_step_resumable`
+   uses a hand-written RUNNING row, which the real executor never produces. The test stays valid and unchanged.
+3. **The durable-ordering property that makes event classification sound (verified in code):**
+   `TaskManager` subscribes `store.append_event` before the agent starts. `EventBus.emit` calls handlers
+   synchronously and **does not swallow exceptions**. `append_event` commits when its `with connect()` block
+   exits. `ToolRuntime.execute` emits `TOOL_STARTED` **before** `registry.execute`, which validates input and
+   then calls `tool.run`. Therefore: **if no `TOOL_STARTED` for (task, step) is durable, the tool body never
+   ran.** A failing persist raises inside `emit` and aborts before the tool. RA8 pins this property, so a future
+   change to EventBus error handling would fail loudly.
+
+**Classifier** (new pure function `classify_step_for_recovery(stored_status, events_for_step)`). It is applied
+by `recover_incomplete` to every step that is not terminal, in every task it pauses. Events are read from the
+same database's `events` table, filtered by `task_id`, then by `step_id` in the payload.
+
+| Stored step | Durable events for (task_id, step_id) | Class | Recovery action | Resume behaviour |
+| --- | --- | --- | --- | --- |
+| PENDING | none | `NOT_STARTED` | none | allowed: normal execution |
+| PENDING | `TOOL_REQUESTED` and/or `APPROVAL_REQUIRED`, **no `TOOL_STARTED`** | `APPROVAL_INTERRUPTED` | none (already safe); `task.error = "paused while awaiting approval; resume requests approval again"` | allowed. A **new** `APPROVAL_REQUIRED` is emitted, and the tool runs **only after a new `decide(True)`** |
+| PENDING | **`TOOL_STARTED`** (with or without `TOOL_COMPLETED`/`FAILED`/`INPUT_INVALID`/`OUTPUT_INVALID`) | `TOOL_INTERRUPTED` | step **PENDING→RUNNING** (legal transition); `task.error = "interrupted after tool <name> started; inspect or cancel"` | **refused**: the existing Phase 0 rule now applies → API 409. No automatic re-execution; the existing safe recovery policy applies (inspect, then cancel) |
+| PENDING | `TOOL_DENIED` | `INCONSISTENT` (unreachable: the executor checkpoints CANCELLED *before* emitting `TOOL_DENIED`) | step PENDING→RUNNING as a fail-closed marker; error `"inconsistent recovery state"` | refused |
+| RUNNING | any | `TOOL_INTERRUPTED` (unchanged Phase 0 behavior) | none | refused |
+
+- The rule is **any `TOOL_STARTED` ever recorded for this (task, step)**, and it is deliberately conservative. For
+  example, `TOOL_INPUT_INVALID` implies the body did not run, but it is not special-cased.
+- An approval granted just before the crash but **before** `TOOL_STARTED` is lost by design. The step is
+  `APPROVAL_INTERRUPTED` and needs re-approval, because approvals are never persisted (RA9).
+- **Missions:** children are classified the same way. In the mission reconcile matrix (§4.6), the row "PAUSED
+  with a RUNNING step" now catches real `TOOL_INTERRUPTED` children → mission resume is refused (409, naming the
+  child). `APPROVAL_INTERRUPTED` children are resumed through the existing path → approval is re-requested →
+  `SUBTASK_WAITING_FOR_APPROVAL` is relayed again.
+- **Alternative considered:** a write-ahead checkpoint of step RUNNING before `ToolRuntime`. It is rejected as
+  the *sole* mechanism: it cannot tell "approved but not started" from "started", and re-requesting approval
+  would then need the illegal RUNNING→PENDING revert. It can be added later as defence-in-depth.
+
+**Scope decision D17. This is a change to existing Phase 0 behavior, so it is not assumed:**
+- **(a)** Apply the classifier to **all** tasks. This fixes the Phase 0 gap for plain tasks too. It is strictly
+  more conservative: an outcome changes only when a durable `TOOL_STARTED` exists, turning "resumable" into
+  "refused".
+- **(b)** Apply it only to lineage tasks (missions and subtasks). Plain-task recovery stays byte-identical to
+  Phase 0, *including its gap*. (b) is sufficient for Phase 2 correctness.
+- **Recommendation: (a)**, but it needs your explicit approval because you asked that Phase 0 not change.
+  Under both options, the existing tests `test_recover_pauses_nonterminal_tasks` (no events → `NOT_STARTED`)
+  and `test_recovery_does_not_make_interrupted_step_resumable` (RUNNING stays RUNNING) pass unchanged.
+
+### 4.8 Child & mission terminal transitions on approval failure (v3)
+
+**Child (executor path, verified in `executor.py::_run_step/_cancel_task`).** While the child waits, its
+*in-memory* task is RUNNING. The API mirror changes only the *stored* row to WAITING_FOR_USER. The executor's
+final checkpoint overwrites the row with the in-memory object.
+
+| Cause | Broker result | Step | Child task (in-memory; stored row) | Child events, in order | Tool body runs? |
+| --- | --- | --- | --- | --- | --- |
+| user denies | `False` | PENDING→CANCELLED (checkpoint) | RUNNING→CANCELLED; row WAITING_FOR_USER→CANCELLED | TOOL_REQUESTED, APPROVAL_REQUIRED, TOOL_DENIED{reason: approval_denied}, TASK_CANCELLED{error_code: task_cancelled, tool_name} | **no** |
+| timeout (`timeout_s`) | `False`; the pending entry is popped under the lock | same | same | same | **no** |
+| queue full (`max_pending`) | `False` immediately; never listed in `/approvals` | same | same (row briefly WAITING_FOR_USER) | same | **no** |
+| no approval channel | `False` | same | same (no mirror) | same | **no** |
+| mission cancel during the wait (token set **before** `broker.cancel_task`) | `False` | same | same | TOOL_REQUESTED, APPROVAL_REQUIRED, TOOL_DENIED{reason: **cancel_requested**}, TASK_CANCELLED{reason: cancel_requested} | **no** |
+| approved, then the token is seen before the tool | `True` | PENDING→CANCELLED (check sits **before** `transition(RUNNING)`) | RUNNING→CANCELLED; row RUNNING (mirror) → CANCELLED | APPROVAL_REQUIRED, TOOL_DENIED{reason: cancel_requested}, TASK_CANCELLED | **no** |
+| approved, no cancel | `True` | PENDING→RUNNING→COMPLETED/FAILED | normal | APPROVAL_REQUIRED, TOOL_STARTED, TOOL_COMPLETED/FAILED | yes, exactly once |
+
+- **Legality:** every transition is in today's maps. Task: RUNNING→CANCELLED, WAITING_FOR_USER→CANCELLED and
+  WAITING_FOR_USER→RUNNING are allowed. Step: PENDING→CANCELLED and PENDING→RUNNING are allowed. **No transition
+  is added.** The store does not validate transitions; it persists the executor's object. That object never
+  enters WAITING_FOR_USER, so no illegal in-memory transition can occur.
+- **Broker race safety (existing, verified):** `request` and `decide` serialize on one `Condition`. On expiry
+  the pending entry is popped under the lock, so a late `decide` returns `False` (API 409) and can never be
+  applied afterwards. A decision that arrives before expiry is returned. `cancel_task` writes denials only for
+  keys that are still pending.
+- **Interface change D18:** recording `cancel_requested` instead of `approval_denied` needs the executor's
+  denial branch to consult the token. Without it, siblings cancelled by the cascade would be logged as
+  `approval_denied` although no user denied them, which is a contradictory audit trail. Plain tasks carry no
+  token (D11), so Phase 0 events are unchanged, including `test_cancel_running_task_via_pending_approval`.
+
+**Mission (orchestrator, sole writer, under its lock):**
+1. The relay receives the child's `TOOL_DENIED`. If `reason=approval_denied` and the orchestrator had not set
+   that child's token → origin = user / expiry / queue → `SUBTASK_APPROVAL_RESOLVED{outcome: denied_or_expired}`.
+   If `reason=cancel_requested` → `{outcome: cancelled}`.
+2. Set the mission token (`reason="approval_denied_or_expired:<subtask_id>"`) → `MISSION_CANCEL_REQUESTED`. From
+   this point the waiting counter may reach 0, but the mission **does not bounce back to RUNNING**. No dispatch,
+   retry, replan, synthesis or verification follows.
+3. Cascade: for each sibling, `child_token.set` → `broker.cancel_task(child)` → `future.cancel()` if queued.
+4. Wait until **every child's stored row is terminal**, then emit `SUBTASK_CANCELLED{error_code:
+   approval_denied | mission_cancelled}` for each. Mission step of the denied child: RUNNING→CANCELLED. A sibling
+   that finished COMPLETED during the race keeps its COMPLETED step and result. Unstarted steps:
+   PENDING→CANCELLED(`mission_cancelled`).
+5. Mission WAITING_FOR_USER→CANCELLED or RUNNING→CANCELLED (both legal), with error `"approval denied or
+   expired: <tool> in subtask <id>"`. `TASK_CANCELLED{error_code: approval_denied_or_expired}` is the mission's
+   last event before the existing `TASK_STREAM_COMPLETE` sentinel.
+
+**Event invariants.** The helper `assert_mission_event_invariants(store, mission_id)` checks them in **every**
+mission test:
+- **I1** Per (task, step), `TOOL_STARTED` and `TOOL_DENIED` are mutually exclusive, and no event for that step
+  follows `TOOL_DENIED`.
+- **I2** Every MEDIUM/HIGH `TOOL_STARTED` is preceded, for the same step, by `APPROVAL_REQUIRED` **and** a
+  `decide(True)` in the current process (broker spy).
+- **I3** Exactly one terminal event per task (`TASK_COMPLETED|FAILED|CANCELLED`), and it is that task's last event.
+- **I4** The mission's terminal event comes after every child's terminal event. After
+  `MISSION_CANCEL_REQUESTED` there is no `SUBTASK_DISPATCHED`, `MISSION_SYNTHESIZED` or `MISSION_VERIFIED`.
+- **I5** Mission COMPLETED ⇒ every active step is COMPLETED. A mission is never COMPLETED after any
+  `SUBTASK_APPROVAL_RESOLVED{denied_or_expired}`.
+- **I6** The tool-body invocation counter (spy) equals the number of `TOOL_STARTED` events.
+- **I7** Each task's stored terminal state matches its last terminal event.
 
 ---
 
@@ -615,6 +810,9 @@ You approved the direction of D1–D8 in principle. The v2 revisions and new dec
 | **D14** | Denial / expiry semantics | Deny ≡ expire ≡ queue-full ⇒ mission CANCELLED, no retry or replan |
 | **D15** | Coding profile ceiling | HIGH with `coding_apply_patch`. 4-layer approval enforcement (§5.2). Inspect→edit pattern |
 | **D16** | Default budgets | §3.6 values (subtasks 6/≤12, repairs 1, replans 1, attempts 2, model calls 24, deadline 1800 s, active missions 1) |
+| **D10′** | Token propagation (v3) | Explicit token argument to the worker functions + `cancellation_scope` entered on the worker thread + parent-linked child tokens. No reliance on ContextVar inheritance (§3.4.1) |
+| **D17** | Event-based recovery classification (v3). **Changes `TaskStore.recover_incomplete`** | **(a)** all tasks: also fixes the Phase 0 mid-tool gap (recommended; needs explicit approval because it changes Phase 0 behavior), or **(b)** lineage tasks only (Phase 0 byte-identical) |
+| **D18** | Cancel-reason attribution (v3). **Changes the executor denial branch** | `cancel_requested` when the token is set, otherwise `approval_denied`. Plain tasks unchanged |
 
 ---
 
@@ -718,15 +916,53 @@ no sleeps-as-synchronization: waits use bounded `Event.wait` and terminal-state 
 | O9 | `test_budgets_enforced` | subtask cap, model-call cap and deadline each → controlled FAILED `mission_budget_exceeded` + cancel cascade |
 | O10 | `test_cross_mission_isolation` | two concurrent missions: no recorded `ModelRequest` of A contains B's objective or results |
 
+**v3, point 1: ContextVar propagation**
+
+| ID | Test | Pass criterion |
+| --- | --- | --- |
+| CX1 | `test_cancel_from_foreign_thread_stops_child_at_next_step` | The child plan has 2 LOW steps; step 1's tool blocks on an Event. Recorded thread ids satisfy **caller ≠ mission thread ≠ child thread**. Inside tool 1, `current_cancellation() is child_token`. The test thread calls `manager.cancel(mission)` → `True`, and while tool 1 is still blocked, `child_token.is_set()` is already True. After release: step 2 is CANCELLED with **no** `TOOL_REQUESTED`/`TOOL_STARTED`; the child has `TASK_CANCELLED{reason: cancel_requested}`; the mission is CANCELLED; I1–I7 hold |
+| CX2 | `test_child_sees_parent_cancel_without_orchestrator_loop` | The orchestrator's wait hook is held blocked. Setting the mission token alone stops the child at the next boundary, proving the parent link and not the relay |
+| CX3 | `test_scope_reset_on_reused_worker_thread` | Subtask pool size 1. Child A (cancelled) and child B run on the **same thread id**. Inside B's tool, `current_cancellation() is token_B` and it is not set. B COMPLETES |
+| CX4 | `test_plain_task_worker_has_clean_scope` | A plain task submitted from a thread that holds an active scope: its tool sees `current_cancellation() is None`. Event sequence = G3 |
+| CX5 | `test_propagation_independent_of_context_inheritance` | Parametrized pool: (i) a standard `ThreadPoolExecutor`; (ii) a test executor that runs each job inside the submitter's `copy_context()` (emulating 3.14 inheritance) while the submitter holds an unrelated token. In both cases the tool sees **exactly** `child_token`, and the cancel outcome equals CX1 |
+| CX6 | `test_agent_core_has_no_hidden_thread_hops` | Static scan: no `threading.Thread`/`ThreadPoolExecutor`/`copy_context`/`to_thread`/`run_in_executor` in `agent_core` outside `task_manager/` and `cancellation.py`. This guards the single-thread assumption behind §3.4.1 item 5 |
+
+**v3, point 2: restart during approval**
+
+| ID | Test | Pass criterion |
+| --- | --- | --- |
+| RA1 | `test_restart_during_approval_requires_new_approval` (real crash) | A `multiprocessing` **spawn** child process (works on Windows) runs `TaskManager` on the DB file. The HIGH tool appends to a marker file when its body runs. The parent waits until `APPROVAL_REQUIRED` is durable, then calls `Process.kill()`. The parent then opens a new `TaskStore`, runs `recover_incomplete` → task PAUSED, step PENDING, class `APPROVAL_INTERRUPTED`. New manager + new broker → `resume` True → a **new** pending entry appears. The **marker is absent** until `decide(True)`; afterwards the task is COMPLETED and the marker count is exactly 1. Deny variant → CANCELLED, marker absent |
+| RA2 | `test_restart_after_tool_started_never_auto_reruns` (real crash) | The tool body appends `started` then blocks. Kill after the marker. Recovery → step PENDING→**RUNNING** (from `TOOL_STARTED` evidence) plus an error. `resume` → False / API 409. **No** new `APPROVAL_REQUIRED`. The marker count stays 1 |
+| RA3 | `test_recovery_classifier_matrix` | Pure and parametrized over the 5 rows of §4.7 |
+| RA4 | `test_recover_reconciles_pending_step_with_tool_started` | Store level: a hand-written row (step PENDING) plus a `TOOL_STARTED` event → after recovery the step is RUNNING and `resume` is refused |
+| RA5 | `test_existing_recovery_tests_unchanged` | Both tests in `test_resume_recovery.py` pass **unmodified** (part of G1) |
+| RA6 | `test_mission_restart_during_child_approval` (real crash) | Mission resume → the child resumes → `SUBTASK_WAITING_FOR_APPROVAL` is emitted again on the mission stream → the tool marker stays absent until `decide(True)` |
+| RA7 | `test_mission_restart_after_child_tool_started` (real crash) | Mission resume → 409 naming the child. The mission stays PAUSED. No new lineage row and no dispatch |
+| RA8 | `test_tool_started_durable_before_tool_body` | (i) The tool body reads the store and finds its own `TOOL_STARTED`. (ii) With a store whose `append_event` raises, the tool body is **never invoked** (counter 0). This pins the ordering property |
+| RA9 | `test_approved_but_not_started_crash_requires_reapproval` (real crash) | An approval callback returns True after `decide`, then a test hook blocks before `ToolRuntime`; the process is killed. Recovery → `APPROVAL_INTERRUPTED` → resume → a **new** approval is required. The marker is absent until then |
+
+**v3, point 3: child terminal state on approval failure** (every test also runs `assert_mission_event_invariants`)
+
+| ID | Test | Pass criterion |
+| --- | --- | --- |
+| AF1 | `test_child_deny_transitions_and_events` | The exact child event sequence from §4.8. Step CANCELLED, child CANCELLED (stored row too), tool counter 0. Mission CANCELLED with `error_code=approval_denied_or_expired`. The mission never re-entered RUNNING after `MISSION_CANCEL_REQUESTED` |
+| AF2 | `test_child_timeout_transitions_and_late_decide` | `timeout_s=0.05`: same as AF1. A later `POST /approvals/{child}/{step}` → 409. The tool never runs |
+| AF3 | `test_child_queue_full_transitions` | `max_pending=1`, pre-occupied: the child is never listed in `/approvals`. Same transitions as AF1. Counter 0 |
+| AF4 | `test_child_no_channel_transitions` | `approval=None`: same transitions. Counter 0 |
+| AF5 | `test_cascade_sibling_reason_is_cancel_requested` | (M4, parallel) one child denied while a sibling waits: the sibling's `TOOL_DENIED{reason: cancel_requested}`; the mission records `SUBTASK_APPROVAL_RESOLVED{cancelled}` for the sibling and `{denied_or_expired}` for the denied child |
+| AF6 | `test_approved_then_cancelled_tool_not_run` | The token is set between `decide(True)` and the tool: step CANCELLED, `TOOL_DENIED{cancel_requested}`, counter 0 |
+| AF7 | `test_decide_vs_expiry_race_consistent` | 200 iterations of `decide(True)` racing the timeout boundary. Each run is either (decide → True, tool ran once, COMPLETED) or (decide → False/409, tool never ran, CANCELLED). Never anything else |
+| AF8 | `test_plain_task_denial_events_unchanged` | Plain task (no token): Phase 0 sequence with `reason: approval_denied`, including after `broker.cancel_task` |
+
 ### 9.3 Milestones (stop for review between each)
 
 | Milestone | Scope | Acceptance |
 | --- | --- | --- |
 | **M1: Contracts (no wiring)** | `contracts.py`, `validation.py`, `specialists.py` (profiles + `effective_tools` + invariant), `mission_planner.py` (Mock + Model), `context.py` | P1, P5 (unit level), D-1…D-6 (validator level), O3 (formatting level) + G1–G2; **zero changes to existing modules** |
-| **M2a: Control plane** | `cancellation.py`, executor/agent hooks, store lineage tables + `create_subtask`, TaskManager pools/tokens/`submit_subtask`/lineage-aware cancel | C1, C2, C5, C8, C10, L1–L3, L6, L7, G3–G4 |
-| **M2b: Orchestrator (serial)** | `orchestrator.py`, `synthesis.py`, `submit_mission`, recovery reconcile | C3, C4, C6, C7, D-2, D-3, D-7, D-8, L4, O1, O2, O5–O8, P2–P4, P6 |
-| **M3: API, events & approvals** | `POST/GET /missions`, new events, `/approvals` enrichment + previews, 409 rules | C9, A1, A2, A4–A10, L8, auth parametrization incl. `/missions` |
-| **M4: Routing, parallelism, replan, budgets, coding post-check, media tools** | §6, pool ≤2, `NOVA_*` budgets, replan + revisions, D5 | A3, D-4, D-5, L5, O4, O9, O10, P7, P8 + concurrency matrix |
+| **M2a: Control plane** | `cancellation.py`, executor/agent hooks, store lineage tables + `create_subtask`, TaskManager pools/tokens/`submit_subtask`/lineage-aware cancel | C1, C2, C5, C8, C10, L1–L3, L6, L7, G3–G4; **v3:** CX3–CX6, RA3–RA5, RA8, AF4, AF8; RA1/RA2 for plain tasks if D17(a) |
+| **M2b: Orchestrator (serial)** | `orchestrator.py`, `synthesis.py`, `submit_mission`, recovery reconcile | C3, C4, C6, C7, D-2, D-3, D-7, D-8, L4, O1, O2, O5–O8, P2–P4, P6; **v3:** CX1, CX2, RA6, RA7, RA9, AF1, AF6, AF7 |
+| **M3: API, events & approvals** | `POST/GET /missions`, new events, `/approvals` enrichment + previews, 409 rules | C9, A1, A2, A4–A10, L8, auth parametrization incl. `/missions`; **v3:** AF2, AF3 (API-level) |
+| **M4: Routing, parallelism, replan, budgets, coding post-check, media tools** | §6, pool ≤2, `NOVA_*` budgets, replan + revisions, D5 | A3, D-4, D-5, L5, O4, O9, O10, P7, P8 + concurrency matrix; **v3:** AF5 |
 | **M5: UI + docs** | RTL mission panel in `index.html` (DAG list, per-subtask status, grouped approvals with preview, cancel/resume), ARCHITECTURE D25+, SECURITY, BUILD_STATUS, opt-in live Ollama mission test | manual RTL checklist; full gates; `PHASE2_IMPLEMENTATION.md` |
 
 ---
@@ -740,8 +976,18 @@ blocked by the RUNNING-step rule; approvals give a bare bool and live in memory 
 cross-step hashes. Each point raised in review now has a concrete mechanism, an interface-conflict resolution
 (§11), and named acceptance tests (§9.2).
 
+**v3** answers the second review with verified behavior:
+- (1) Cancellation tokens travel as explicit arguments and are scoped on the worker thread, never inherited.
+- (2) A restart during approval is already resumable, because the step is PENDING. A pre-existing Phase 0 gap
+  (mid-tool crashes are resumable because RUNNING is never persisted) is surfaced and fixed by event-log
+  classification, which is sound because `TOOL_STARTED` is durable before the tool body runs.
+- (3) Approval failures map to legal, already-existing transitions, with no unauthorized execution. A
+  token-aware denial reason keeps the audit trail free of contradictions.
+- Every point has a named test, including real-process-kill restart tests that also run on Windows.
+
 **Stopping here for external review.** No code has been changed and M1 has not started. Approval is requested
-for **D1′, D8′, D10–D16** (D2–D7 carried over from v1). D9 / §7 stays **PENDING INPUT** until the ZIP is provided.
+for **D1′, D8′, D10′, D11–D18** (D2–D7 carried over from v1). **D17 needs an explicit (a)/(b) choice** because
+option (a) changes Phase 0 recovery behavior. D9 / §7 stays **PENDING INPUT** until the ZIP is provided.
 
 ---
 
@@ -764,3 +1010,8 @@ for **D1′, D8′, D10–D16** (D2–D7 carried over from v1). D9 / §7 stays *
 | K13 | Planner contract | plan inputs are fixed at planning time; no step-output references (`planner.py`) | a single plan cannot carry a patch hash | inspect→edit subtasks + result passing (§4.2) | none |
 | K14 | `ContextBuilder` | `ContextKind = Literal["memory","document"]`; query = request (`rag/context.py`) | dependency results are not retrieval items | `MissionAwarePlanner` appends a separately budgeted block to the planner's `context=` argument | none |
 | K15 | `PermissionPolicy` | HIGH/MEDIUM → REQUIRES_APPROVAL by default; not env-configurable today | future config could auto-allow inside missions | orchestration invariant rejects auto-allow for subtasks (§5.2 layer 2) | none |
+| K16 | `ThreadPoolExecutor` / `contextvars` (v3) | Workers do not receive the submitter's context (verified, Python 3.11). 3.14 free-threaded builds may inherit context on thread creation, and pool threads are reused | a token set as a ContextVar in the submitter would be invisible, or stale, in the worker | explicit token argument, scope entered on the worker thread and reset in `finally`, parent-linked tokens (§3.4.1) | none (plain `_run` gets a neutral `None` scope) |
+| K17 | `Executor` checkpoints + `recover_incomplete` (v3) | Step RUNNING is **never persisted**. During a tool body the stored step is PENDING (reproduced) | the Phase 0 "interrupted RUNNING step" refusal never triggers for real crashes | event-log classifier in `recover_incomplete` (§4.7) | **changes Phase 0 recovery for plain tasks only under D17(a)** |
+| K18 | `EventBus.emit` (v3) | handlers are synchronous and their exceptions propagate to the emitter | (+) makes `TOOL_STARTED` provably durable before the tool body; (−) a failing orchestrator relay handler would abort the child's tool | the relay contains its own exceptions (bounded log + mission-level error flag) and never raises into the child; `append_event` keeps propagating (RA8) | none |
+| K19 | `Executor` denial branch (v3) | every `False` from `request_approval` becomes `TOOL_DENIED{approval_denied}` | siblings cancelled by the cascade would be logged as user denials | token-aware reason `cancel_requested` (D18) | none for plain tasks |
+| K20 | `api.approval_callback` mirror (v3) | sets the row to WAITING_FOR_USER before `broker.request`; it never reverts it on denial | after a full queue the row is briefly WAITING with no actionable approval | the executor's final checkpoint overwrites the row to CANCELLED; the UI treats `/approvals` (not row state) as the source of actionable items | none |
