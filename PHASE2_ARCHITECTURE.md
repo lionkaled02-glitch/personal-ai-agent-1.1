@@ -1,13 +1,15 @@
-# NOVA AUTONOMOUS — Phase 2 Architecture Design Review (v3)
+# NOVA AUTONOMOUS — Phase 2 Architecture Design Review (v3, approved)
 
-**Status:** DESIGN REVIEW ONLY. No Phase 2 code has been written. No existing files have been changed
-(this document is the only file touched).
-**Baseline:** branch `arena/479d1605-personal-ai-agent-1-1` @ `de33e39` (v2 of this document; v1 `28291e0`;
-Phase 0 + Phase 1 `259f8c3`). Gates: pytest **1009 passed / 5 skipped**, mypy strict **0 issues / 203 files**,
+**Status:** v3 **approved**, including **D17(a)** (§0.2). Milestone **M1 (contracts, no wiring)** is
+implemented in `packages/agent-core/src/agent_core/orchestration/`; see `PHASE2_M1.md`. M1 changes no
+existing module. M2a and later have **not** started.
+**Baseline:** branch `arena/479d1605-personal-ai-agent-1-1` @ `293050e` (v3 of this document; v2 `de33e39`;
+v1 `28291e0`; Phase 0 + Phase 1 `259f8c3`). Design-time gates: pytest **1009 passed / 5 skipped**, mypy strict **0 issues / 203 files**,
 ruff + format clean.
 **Constraints honored:** one unified system, **one central orchestrator**, **no second execution engine**.
-Phase 0 (API security, cancel/resume rules), Phase 1 (Ollama provider + file-scoped `urllib.request`
-allowlist) and the permission system stay intact.
+Phase 1 (Ollama provider + file-scoped `urllib.request` allowlist) and the permission system stay intact.
+Phase 0 (API security, cancel/resume rules) stays intact with **exactly one approved exception**: the D17(a)
+recovery fix (§0.2, §4.7), to be implemented in M2a. No other Phase 0 behavior changes.
 
 > **Input note:** `nova-agent-source.zip` is **still not present**. §7 remains **PENDING INPUT**.
 
@@ -57,6 +59,28 @@ body ran, plus a `ThreadPoolExecutor` ContextVar probe. Scratch script in `/tmp`
   no behavioral effect. The `agent_factory` signature is unchanged.
 - **Not changed:** `ApprovalBroker`, `EventBus`, `ToolRuntime`, `tasks.py` transition maps, `planner.py`,
   providers/Ollama, Phase 0 API security.
+
+### 0.2 Approved after the v3 review: D17(a) and its exact scope
+
+The reviewer approved **D17(a)**. This is the **only** approved change to Phase 0 behavior, and it is
+limited to restart recovery:
+
+1. `classify_step_for_recovery` (§4.7) is applied during `TaskStore.recover_incomplete` to **all** tasks:
+   plain tasks, missions and subtasks.
+2. A step with a durable `TOOL_STARTED` event is **never re-run**. It becomes RUNNING (legal PENDING→RUNNING),
+   and resume is refused (API 409) through the existing Phase 0 rule.
+3. A step whose tool **did not start** stays PENDING and resumable. If it needs approval, resume issues a
+   **new** approval request. A pre-crash approval is never reused.
+
+**Everything else in Phase 0 is preserved unchanged:** API security middleware (Bearer, origin, loopback),
+cancel rules (including `cancel()` → False for a running plain task without an approval wait, D11),
+"nothing auto-resumes", the 409 rules, WS cursor pagination, the permission and approval system, and
+`tasks.py` transition maps. The approval is **not** a licence to change the permission or security system.
+Existing tests such as `test_recover_pauses_nonterminal_tasks` and
+`test_recovery_does_not_make_interrupted_step_resumable` must pass **unmodified**.
+
+**When:** implemented in **M2a** with RA1–RA5 and RA8 for plain tasks as well. **M1 does not implement it.**
+M1 touches no existing module (no `executor.py`, `agent.py`, TaskManager, TaskStore or API change).
 
 ---
 
@@ -611,14 +635,13 @@ same database's `events` table, filtered by `task_id`, then by `step_id` in the 
   the *sole* mechanism: it cannot tell "approved but not started" from "started", and re-requesting approval
   would then need the illegal RUNNING→PENDING revert. It can be added later as defence-in-depth.
 
-**Scope decision D17. This is a change to existing Phase 0 behavior, so it is not assumed:**
-- **(a)** Apply the classifier to **all** tasks. This fixes the Phase 0 gap for plain tasks too. It is strictly
-  more conservative: an outcome changes only when a durable `TOOL_STARTED` exists, turning "resumable" into
-  "refused".
-- **(b)** Apply it only to lineage tasks (missions and subtasks). Plain-task recovery stays byte-identical to
-  Phase 0, *including its gap*. (b) is sufficient for Phase 2 correctness.
-- **Recommendation: (a)**, but it needs your explicit approval because you asked that Phase 0 not change.
-  Under both options, the existing tests `test_recover_pauses_nonterminal_tasks` (no events → `NOT_STARTED`)
+**Scope decision D17: ✅ APPROVED as (a)** (§0.2). This is the only approved change to Phase 0 behavior:
+- **(a, approved)** Apply the classifier to **all** tasks. This fixes the Phase 0 gap for plain tasks too. It is
+  strictly more conservative: an outcome changes only when a durable `TOOL_STARTED` exists, turning
+  "resumable" into "refused". Not-started steps stay resumable and re-request approval when needed.
+- (b, not chosen) Apply it only to lineage tasks. Plain-task recovery would have stayed byte-identical to
+  Phase 0, *including its gap*.
+- Implemented in **M2a**, not M1. Under the approved option, the existing tests `test_recover_pauses_nonterminal_tasks` (no events → `NOT_STARTED`)
   and `test_recovery_does_not_make_interrupted_step_resumable` (RUNNING stays RUNNING) pass unchanged.
 
 ### 4.8 Child & mission terminal transitions on approval failure (v3)
@@ -811,7 +834,7 @@ You approved the direction of D1–D8 in principle. The v2 revisions and new dec
 | **D15** | Coding profile ceiling | HIGH with `coding_apply_patch`. 4-layer approval enforcement (§5.2). Inspect→edit pattern |
 | **D16** | Default budgets | §3.6 values (subtasks 6/≤12, repairs 1, replans 1, attempts 2, model calls 24, deadline 1800 s, active missions 1) |
 | **D10′** | Token propagation (v3) | Explicit token argument to the worker functions + `cancellation_scope` entered on the worker thread + parent-linked child tokens. No reliance on ContextVar inheritance (§3.4.1) |
-| **D17** | Event-based recovery classification (v3). **Changes `TaskStore.recover_incomplete`** | **(a)** all tasks: also fixes the Phase 0 mid-tool gap (recommended; needs explicit approval because it changes Phase 0 behavior), or **(b)** lineage tasks only (Phase 0 byte-identical) |
+| **D17** | Event-based recovery classification (v3). **Changes `TaskStore.recover_incomplete`** | ✅ **APPROVED (a):** all tasks; also fixes the Phase 0 mid-tool gap. The only approved Phase 0 change (§0.2); everything else in Phase 0 is preserved. Implemented in M2a |
 | **D18** | Cancel-reason attribution (v3). **Changes the executor denial branch** | `cancel_requested` when the token is set, otherwise `approval_denied`. Plain tasks unchanged |
 
 ---
@@ -958,8 +981,8 @@ no sleeps-as-synchronization: waits use bounded `Event.wait` and terminal-state 
 
 | Milestone | Scope | Acceptance |
 | --- | --- | --- |
-| **M1: Contracts (no wiring)** | `contracts.py`, `validation.py`, `specialists.py` (profiles + `effective_tools` + invariant), `mission_planner.py` (Mock + Model), `context.py` | P1, P5 (unit level), D-1…D-6 (validator level), O3 (formatting level) + G1–G2; **zero changes to existing modules** |
-| **M2a: Control plane** | `cancellation.py`, executor/agent hooks, store lineage tables + `create_subtask`, TaskManager pools/tokens/`submit_subtask`/lineage-aware cancel | C1, C2, C5, C8, C10, L1–L3, L6, L7, G3–G4; **v3:** CX3–CX6, RA3–RA5, RA8, AF4, AF8; RA1/RA2 for plain tasks if D17(a) |
+| **M1: Contracts (no wiring)** ✅ done, see `PHASE2_M1.md` | `contracts.py`, `validation.py`, `specialists.py` (profiles + `effective_tools` + invariant), `mission_planner.py` (Model decomposer; the deterministic `MockMissionPlanner` moves to M2b, where mock-mode wiring needs it), `context.py` | P1, P5 (unit level), D-1…D-8 (decomposer/contract level), O3 (formatting level) + G1–G2; **zero changes to existing modules** |
+| **M2a: Control plane** | `cancellation.py`, executor/agent hooks, store lineage tables + `create_subtask`, TaskManager pools/tokens/`submit_subtask`/lineage-aware cancel | C1, C2, C5, C8, C10, L1–L3, L6, L7, G3–G4; **v3:** CX3–CX6, RA3–RA5, RA8, AF4, AF8; RA1/RA2 for plain tasks (D17(a), approved) |
 | **M2b: Orchestrator (serial)** | `orchestrator.py`, `synthesis.py`, `submit_mission`, recovery reconcile | C3, C4, C6, C7, D-2, D-3, D-7, D-8, L4, O1, O2, O5–O8, P2–P4, P6; **v3:** CX1, CX2, RA6, RA7, RA9, AF1, AF6, AF7 |
 | **M3: API, events & approvals** | `POST/GET /missions`, new events, `/approvals` enrichment + previews, 409 rules | C9, A1, A2, A4–A10, L8, auth parametrization incl. `/missions`; **v3:** AF2, AF3 (API-level) |
 | **M4: Routing, parallelism, replan, budgets, coding post-check, media tools** | §6, pool ≤2, `NOVA_*` budgets, replan + revisions, D5 | A3, D-4, D-5, L5, O4, O9, O10, P7, P8 + concurrency matrix; **v3:** AF5 |
@@ -985,9 +1008,9 @@ cross-step hashes. Each point raised in review now has a concrete mechanism, an 
   token-aware denial reason keeps the audit trail free of contradictions.
 - Every point has a named test, including real-process-kill restart tests that also run on Windows.
 
-**Stopping here for external review.** No code has been changed and M1 has not started. Approval is requested
-for **D1′, D8′, D10′, D11–D18** (D2–D7 carried over from v1). **D17 needs an explicit (a)/(b) choice** because
-option (a) changes Phase 0 recovery behavior. D9 / §7 stays **PENDING INPUT** until the ZIP is provided.
+**Review outcome:** v3 was approved, including **D17(a)** (§0.2), which is the only approved Phase 0 change and
+is implemented in M2a. **M1 is implemented** (`PHASE2_M1.md`). Work stops after each milestone for external
+review; M2a has not started. D9 / §7 stays **PENDING INPUT** until the ZIP is provided.
 
 ---
 
@@ -1011,7 +1034,7 @@ option (a) changes Phase 0 recovery behavior. D9 / §7 stays **PENDING INPUT** u
 | K14 | `ContextBuilder` | `ContextKind = Literal["memory","document"]`; query = request (`rag/context.py`) | dependency results are not retrieval items | `MissionAwarePlanner` appends a separately budgeted block to the planner's `context=` argument | none |
 | K15 | `PermissionPolicy` | HIGH/MEDIUM → REQUIRES_APPROVAL by default; not env-configurable today | future config could auto-allow inside missions | orchestration invariant rejects auto-allow for subtasks (§5.2 layer 2) | none |
 | K16 | `ThreadPoolExecutor` / `contextvars` (v3) | Workers do not receive the submitter's context (verified, Python 3.11). 3.14 free-threaded builds may inherit context on thread creation, and pool threads are reused | a token set as a ContextVar in the submitter would be invisible, or stale, in the worker | explicit token argument, scope entered on the worker thread and reset in `finally`, parent-linked tokens (§3.4.1) | none (plain `_run` gets a neutral `None` scope) |
-| K17 | `Executor` checkpoints + `recover_incomplete` (v3) | Step RUNNING is **never persisted**. During a tool body the stored step is PENDING (reproduced) | the Phase 0 "interrupted RUNNING step" refusal never triggers for real crashes | event-log classifier in `recover_incomplete` (§4.7) | **changes Phase 0 recovery for plain tasks only under D17(a)** |
+| K17 | `Executor` checkpoints + `recover_incomplete` (v3) | Step RUNNING is **never persisted**. During a tool body the stored step is PENDING (reproduced) | the Phase 0 "interrupted RUNNING step" refusal never triggers for real crashes | event-log classifier in `recover_incomplete` (§4.7) | **changes Phase 0 recovery for plain tasks (D17(a), approved; the only Phase 0 change; M2a)** |
 | K18 | `EventBus.emit` (v3) | handlers are synchronous and their exceptions propagate to the emitter | (+) makes `TOOL_STARTED` provably durable before the tool body; (−) a failing orchestrator relay handler would abort the child's tool | the relay contains its own exceptions (bounded log + mission-level error flag) and never raises into the child; `append_event` keeps propagating (RA8) | none |
 | K19 | `Executor` denial branch (v3) | every `False` from `request_approval` becomes `TOOL_DENIED{approval_denied}` | siblings cancelled by the cascade would be logged as user denials | token-aware reason `cancel_requested` (D18) | none for plain tasks |
 | K20 | `api.approval_callback` mirror (v3) | sets the row to WAITING_FOR_USER before `broker.request`; it never reverts it on denial | after a full queue the row is briefly WAITING with no actionable approval | the executor's final checkpoint overwrites the row to CANCELLED; the UI treats `/approvals` (not row state) as the source of actionable items | none |
